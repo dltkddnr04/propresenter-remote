@@ -14,6 +14,7 @@ import (
 
 const nativeCookie = "propresenter-native=1; Path=/; SameSite=Lax"
 const nativeTokenCookieName = "propresenter-native-token"
+const nativeTokenHeader = "X-ProPresenter-Token"
 const nativeBootstrapParam = "propresenter-native-token"
 
 var hopByHopHeaders = []string{
@@ -90,11 +91,11 @@ func newReverseProxy(target *url.URL, client *http.Client, isProPresenter bool, 
 	proxy := &httputil.ReverseProxy{
 		Director: func(request *http.Request) {
 			removeHopByHopHeaders(request.Header)
-			if isProPresenter {
-				// The native bootstrap token is only for this proxy. Never forward
-				// it to the ProPresenter process.
-				removeCookie(request.Header, nativeTokenCookieName)
-			}
+			// The native bootstrap token is only for this proxy. It must never
+			// cross either upstream boundary (Worker assets or ProPresenter).
+			// The proxy has already authenticated the request in ServeHTTP.
+			removeCookie(request.Header, nativeTokenCookieName)
+			deleteHeaderCaseInsensitive(request.Header, nativeTokenHeader)
 
 			incomingPath := request.URL.EscapedPath()
 			if incomingPath == "" {
@@ -273,7 +274,7 @@ func hasNativeToken(request *http.Request, expected string) bool {
 	if cookie, err := request.Cookie(nativeTokenCookieName); err == nil && secureTokenEqual(cookie.Value, expected) {
 		return true
 	}
-	return secureTokenEqual(request.Header.Get("X-ProPresenter-Token"), expected)
+	return secureTokenEqual(request.Header.Get(nativeTokenHeader), expected)
 }
 
 func secureTokenEqual(actual, expected string) bool {

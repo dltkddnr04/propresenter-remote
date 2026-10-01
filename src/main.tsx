@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CanonicalState, LibraryPresentationContext, Playlist, PlaylistItem, PlaylistItemContext, PresentationContext, arrangementFingerprint, activeGroupKey, activePresentationContext, currentCueIndex, groupStarts, isCurrentContext, libraryPresentationContext, playlistItemContext, remoteDisplayMode, slideText } from './propresenter';
+import { CanonicalState, LibraryPresentationContext, Playlist, PlaylistItem, PlaylistItemContext, PresentationContext, activeGroupKey, activePresentationContext, currentCueIndex, groupStarts, isCurrentContext, libraryPresentationContext, playlistItemContext, remoteDisplayMode, slideText } from './propresenter';
 import { isNativeProxy } from './propresenter-client';
 import { ProPresenterSessionProvider, activePlaylistThumbnailUrl, genericPresentationThumbnailUrl, useActivePresentationCues, useLibraries, useLibraryItems, usePlaylistItems, usePlaylists, usePresentationCues, useProPresenterSession } from './propresenter-session';
 import './styles.css';
@@ -29,8 +29,10 @@ function Thumb({ context, index, quality }: { context: PresentationContext; inde
 function PresentationBlock({ context, mode, quality, onRendered, followTarget = false }: { context: PresentationContext; mode: 'preview' | 'text'; quality: string; onRendered?: () => void; followTarget?: boolean }) {
   const { state, commands } = useProPresenterSession();
   const query = usePresentationCues(context);
-  const slides = query.data ?? [];
+  const slides = query.data?.slides ?? [];
+  const activeSnapshot = query.data?.snapshot ?? null;
   const active = currentCueIndex(state, context);
+  const liveCueReady = context.source !== 'playlist' || !isCurrentContext(state, context) || activeSnapshot?.verified === true;
   const arrangementLabel = context.source === 'playlist' && context.arrangementName
     ? ` · ${context.arrangementName}${isCurrentContext(state, context) ? '' : ' · 기본 cue 기준'}`
     : '';
@@ -51,12 +53,12 @@ function PresentationBlock({ context, mode, quality, onRendered, followTarget = 
           <button
             key={`${context.cacheKey}-${slide.cueIndex}`}
             className={`slide-card ${active === slide.cueIndex ? 'active' : ''}`}
-            disabled={query.isPlaceholderData || query.data === undefined}
+            disabled={query.isPlaceholderData || query.data === undefined || !liveCueReady}
             data-context-key={context.cacheKey}
             data-slide-index={slide.cueIndex}
             onClick={() => {
               if (context.source === 'library') void commands.triggerLibraryCue(context, slide.cueIndex).catch(() => undefined);
-              else if (context.source === 'playlist') void commands.triggerPlaylistCue(context, { ...slide, sourceArrangementFingerprint: arrangementFingerprint(slides) }).catch(() => undefined);
+              else if (context.source === 'playlist') void commands.triggerPlaylistCue(context, { ...slide, ...(activeSnapshot?.verified ? { sourceArrangementFingerprint: activeSnapshot.arrangementFingerprint } : {}) }).catch(() => undefined);
               else void commands.triggerPresentationCue(context, slide).catch(() => undefined);
             }}
           >
@@ -146,7 +148,18 @@ function Controller({ settings, onConnection, native }: { settings: Settings; on
   // Only an enriched playlist item has a verified playlist identity. If the
   // focused item and slide_index disagree, keep the output presentation
   // unscoped instead of attaching the wrong arrangement to it.
-  const activeContext = state?.presentationId && state.outputLayers?.slide === true && !state.playlistItem ? activePresentationContext(state.presentationId, state.presentationName) : null;
+  const activePlaylistDetailMismatch = Boolean(
+    state?.playlistId
+    && state.playlistItemId
+    && state.playlistItemIndex !== null
+    && !state.playlistItem
+    && selectedPlaylistItems.isFetched
+    && selectedPlaylistItems.data?.some((item) => item.id === state.playlistItemId && item.index === state.playlistItemIndex && item.presentationId !== state.presentationId),
+  );
+  const activeContext = state?.presentationId && state.outputLayers?.slide === true
+    && ((state.playlistId === null && state.playlistItemId === null) || activePlaylistDetailMismatch)
+    ? activePresentationContext(state.presentationId, state.presentationName)
+    : null;
   const liveContext = state?.playlistItem ?? activeContext;
   const selectedLibraryPresentation = presentation?.source === 'library' ? presentation : state?.playlistItem ?? activeContext;
   useEffect(() => {
@@ -191,9 +204,9 @@ function Remote() {
   const mixedOutput = slideOutput && Boolean(state?.outputLayers && (state.outputLayers.media || state.outputLayers.videoInput || state.outputLayers.props || state.outputLayers.announcements));
   const outputMessage = !slideOutput ? state?.outputLayers?.media || state?.outputLayers?.videoInput ? '슬라이드 레이어가 꺼져 있습니다. 미디어 또는 비디오 입력 출력 중입니다.' : '슬라이드 레이어가 꺼져 있습니다.' : '';
   const currentText = outputMessage || state?.currentCue?.text || '';
-  const groupDataReady = Boolean(activeSnapshot && !activeCues.isPlaceholderData && Date.now() - activeSnapshot.fetchedAt < 3_000 && activeSnapshot.presentationId === state?.presentationId && activeSnapshot.playlistItemCacheKey === (state?.playlistItem?.cacheKey ?? null));
+  const groupDataReady = Boolean(activeSnapshot?.verified && !activeCues.isPlaceholderData && Date.now() - activeSnapshot.fetchedAt < 3_000 && activeSnapshot.presentationId === state?.presentationId && activeSnapshot.playlistItemCacheKey === (state?.playlistItem?.cacheKey ?? null));
   const degraded = connection.status === 'connected' && Boolean(connection.error);
-  return <main className="remote-app" data-presentation-id={state?.presentationId ?? ''} data-slide-index={state?.slideIndex ?? ''} data-connection-status={connection.status}><section className="remote-screen"><header className="remote-header"><button className="remote-back" onClick={() => window.location.assign('/')}>컨트롤러</button><div className="remote-mode-switch">{(['text', 'preview', 'auto'] as RemoteMode[]).map((entry) => <button key={entry} className={mode === entry ? 'active' : ''} onClick={() => setMode(entry)}>{entry === 'text' ? '텍스트' : entry === 'preview' ? '미리보기' : '자동'}</button>)}</div><span className={`remote-status connection-${connection.status}${degraded ? ' connection-degraded' : ''}`} title={connection.error ?? undefined}><span className={`status-dot ${connection.status}${degraded ? ' degraded' : ''}`} aria-hidden="true" />{connection.status === 'connected' ? degraded ? '연결됨 · 일부 상태 확인 실패' : '연결됨' : connection.status === 'error' ? '연결 오류' : '확인 중'}</span></header>{commands.error && <p className="remote-command-error" role="alert">{commands.error}</p>}<div className={`remote-slides ${display === 'preview' ? 'single' : ''}`}><RemoteSlide label={mixedOutput ? '현재 슬라이드 · 합성 출력' : '현재'} text={currentText} preview={preview} />{display === 'text' && <RemoteSlide label="다음" text={slideOutput ? state?.nextCue?.text ?? '' : ''} preview={null} />}</div></section><section className="remote-control-area"><section className="remote-controls"><button className="remote-control previous" onClick={() => void commands.previous().catch(() => undefined)}>‹<span>이전</span></button><button className="remote-control next" onClick={() => void commands.next().catch(() => undefined)}><span>다음</span>›</button></section><nav className="remote-group-strip">{groups.map((group) => { const target = activeSnapshot && state?.presentationId ? { index: group.index, groupKey: group.key, presentationId: activeSnapshot.presentationId ?? state.presentationId, playlistItemCacheKey: activeSnapshot.playlistItemCacheKey, arrangementFingerprint: activeSnapshot.arrangementFingerprint, fetchedAt: activeSnapshot.fetchedAt } : null; return <button key={group.key} className={group.key === currentGroup ? 'active' : ''} disabled={!slideOutput || !groupDataReady || !target} onClick={() => target && void commands.triggerActiveGroup(target).catch(() => undefined)}>{group.name}</button>; })}</nav></section></main>;
+  return <main className="remote-app" data-presentation-id={state?.presentationId ?? ''} data-slide-index={state?.slideIndex ?? ''} data-connection-status={connection.status}><section className="remote-screen"><header className="remote-header"><button className="remote-back" onClick={() => window.location.assign('/')}>컨트롤러</button><div className="remote-mode-switch">{(['text', 'preview', 'auto'] as RemoteMode[]).map((entry) => <button key={entry} className={mode === entry ? 'active' : ''} onClick={() => setMode(entry)}>{entry === 'text' ? '텍스트' : entry === 'preview' ? '미리보기' : '자동'}</button>)}</div><span className={`remote-status connection-${connection.status}${degraded ? ' connection-degraded' : ''}`} title={connection.error ?? undefined}><span className={`status-dot ${connection.status}${degraded ? ' degraded' : ''}`} aria-hidden="true" />{connection.status === 'connected' ? degraded ? '연결됨 · 일부 상태 확인 실패' : '연결됨' : connection.status === 'error' ? '연결 오류' : '확인 중'}</span></header>{commands.error && <p className="remote-command-error" role="alert">{commands.error}</p>}<div className={`remote-slides ${display === 'preview' ? 'single' : ''}`}><RemoteSlide label={mixedOutput ? '현재 슬라이드 · 합성 출력' : '현재'} text={currentText} preview={preview} />{display === 'text' && <RemoteSlide label="다음" text={slideOutput ? state?.nextCue?.text ?? '' : ''} preview={null} />}</div></section><section className="remote-control-area"><section className="remote-controls"><button className="remote-control previous" onClick={() => void commands.previous().catch(() => undefined)}>‹<span>이전</span></button><button className="remote-control next" onClick={() => void commands.next().catch(() => undefined)}><span>다음</span>›</button></section><nav className="remote-group-strip">{groups.map((group) => { const target = activeSnapshot && state?.presentationId ? { index: group.index, groupKey: group.key, presentationId: activeSnapshot.presentationId ?? state.presentationId, playlistItemCacheKey: activeSnapshot.playlistItemCacheKey, arrangementFingerprint: activeSnapshot.arrangementFingerprint, fetchedAt: activeSnapshot.fetchedAt, verified: activeSnapshot.verified } : null; return <button key={group.key} className={group.key === currentGroup ? 'active' : ''} disabled={!slideOutput || !groupDataReady || !target} onClick={() => target && void commands.triggerActiveGroup(target).catch(() => undefined)}>{group.name}</button>; })}</nav></section></main>;
 }
 export function SessionApp({ settings, connection, native = false }: { settings: Settings; connection: () => void; native?: boolean }) { const path = typeof location === 'undefined' ? '/' : location.pathname.replace(/\/+$/, '') || '/'; return <ProPresenterSessionProvider settings={settings}>{path === '/remote' ? <Remote /> : <Controller settings={settings} onConnection={connection} native={native} />}</ProPresenterSessionProvider>; }
 export function App() {

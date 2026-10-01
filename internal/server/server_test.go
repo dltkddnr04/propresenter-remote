@@ -224,6 +224,55 @@ func TestNewHandlerWithTokenProtectsAPIAndDoesNotForwardToken(t *testing.T) {
 	}
 }
 
+func TestNewHandlerWithTokenNeverForwardsSecretToEitherUpstream(t *testing.T) {
+	workerCookies := make(chan string, 1)
+	propresenterCookies := make(chan string, 1)
+	workerHeaders := make(chan string, 1)
+	propresenterHeaders := make(chan string, 1)
+	transport := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Host == "worker.local" {
+			workerCookies <- request.Header.Get("Cookie")
+			workerHeaders <- request.Header.Get(nativeTokenHeader)
+			return response(request, http.StatusOK, http.Header{"Content-Type": {"text/html"}}, "<html></html>"), nil
+		}
+		propresenterCookies <- request.Header.Get("Cookie")
+		propresenterHeaders <- request.Header.Get(nativeTokenHeader)
+		return response(request, http.StatusNoContent, nil, ""), nil
+	})
+	handler := NewHandlerWithToken("http://worker.local", "http://propresenter.local", &http.Client{Transport: transport}, "random-session-token")
+
+	workerRequest := httptest.NewRequest(http.MethodGet, "http://proxy.local/", nil)
+	workerRequest.AddCookie(&http.Cookie{Name: nativeTokenCookieName, Value: "random-session-token"})
+	workerRequest.Header.Set(nativeTokenHeader, "random-session-token")
+	workerRecorder := httptest.NewRecorder()
+	handler.ServeHTTP(workerRecorder, workerRequest)
+	if workerRecorder.Code != http.StatusOK {
+		t.Fatalf("worker status = %d, want %d", workerRecorder.Code, http.StatusOK)
+	}
+
+	apiRequest := httptest.NewRequest(http.MethodGet, "http://proxy.local/v1/trigger/next", nil)
+	apiRequest.AddCookie(&http.Cookie{Name: nativeTokenCookieName, Value: "random-session-token"})
+	apiRequest.Header.Set(nativeTokenHeader, "random-session-token")
+	apiRecorder := httptest.NewRecorder()
+	handler.ServeHTTP(apiRecorder, apiRequest)
+	if apiRecorder.Code != http.StatusNoContent {
+		t.Fatalf("ProPresenter status = %d, want %d", apiRecorder.Code, http.StatusNoContent)
+	}
+
+	if got := <-workerCookies; strings.Contains(got, nativeTokenCookieName) || strings.Contains(got, "random-session-token") {
+		t.Fatalf("native token reached Worker upstream: %q", got)
+	}
+	if got := <-propresenterCookies; strings.Contains(got, nativeTokenCookieName) || strings.Contains(got, "random-session-token") {
+		t.Fatalf("native token reached ProPresenter upstream: %q", got)
+	}
+	if got := <-workerHeaders; got != "" {
+		t.Fatalf("native token header reached Worker upstream: %q", got)
+	}
+	if got := <-propresenterHeaders; got != "" {
+		t.Fatalf("native token header reached ProPresenter upstream: %q", got)
+	}
+}
+
 func TestNewHandlerReturnsBadGatewayForUpstreamError(t *testing.T) {
 	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return nil, errors.New("connection refused")

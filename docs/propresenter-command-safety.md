@@ -16,3 +16,7 @@
 `/v1/presentation/active/{index}/trigger`와 group trigger는 숫자 index를 사용하므로, 현재 active presentation/arrangement를 확인할 수 없는 상태에서는 실행하지 않는다. cue UUID가 runtime에 존재하지 않는 경우에는 group occurrence, slide offset, 인접 cue, 내용 fingerprint를 보조 증거로만 사용하고, ambiguity를 임의로 해소하지 않는다.
 
 Output layer가 `null`이거나 `slide !== true`인 경우에는 active cue/group 같은 index 기반 명령을 실행하지 않는다. 화면은 마지막 canonical 상태를 유지할 수 있지만, 표시용 placeholder나 stale query data를 live command의 identity로 사용하지 않는다.
+
+Remote의 active arrangement snapshot은 presentation UUID만으로 신뢰하지 않는다. playlist item/cache identity와 arrangement fingerprint를 함께 보관하고, 전환 뒤 동일 payload가 안정적으로 확인된 snapshot만 `verified` target으로 만든다. placeholder 또는 검증 전 snapshot은 화면에 남겨 깜빡임을 줄일 수 있지만 group/cue 명령에는 사용할 수 없다. root React Query cache의 raw snapshot과 playlist detail이 보강된 session state가 다를 때에는 output identity가 같은 경우에만 보강 정보를 합쳐 명령 검증에 사용한다.
+
+각 command 실행에는 enqueue 시점부터의 10초 absolute deadline이 있다. 큐 대기, 상태 재조회, 전환 확인, 최종 검증, 실제 trigger 요청 모두 같은 AbortSignal을 사용하며 deadline 이후에는 trigger하지 않고 pending을 해제한다. 명령 완료마다 canonical reconciliation은 한 번만 예약하고, 겹친 완료는 마지막 수렴 read로 coalesce한다.

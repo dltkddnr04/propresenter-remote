@@ -132,6 +132,42 @@ describe('shared command service', () => {
     expect(calls).toContain('/v1/presentation/active/group/1/trigger');
   });
 
+  it('accepts a valid enriched playlist group even when the root cache is raw', async () => {
+    const calls: string[] = [];
+    const livePlaylist = { uuid: 'playlist-b', name: 'Playlist B', index: 0 };
+    const liveItem = { uuid: 'item-b', name: 'Presentation B', index: 2 };
+    const bSlides = [{ text: 'B one', notes: '', label: '1' }, { text: 'B two', notes: '', label: '2' }];
+    const bPresentation = { presentation: { id: id('presentation-b'), groups: [{ name: 'B group', color: null, slides: bSlides.map((slide) => ({ ...slide, enabled: true, color: null })) }], has_timeline: false, destination: 'presentation' as const } };
+    const bFingerprint = arrangementFingerprint(flattenSlides(bPresentation, 'active-arrangement'));
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname;
+      calls.push(path);
+      if (path === '/v1/presentation/active/group/0/trigger') return Promise.resolve(new Response(null, { status: 204 }));
+      if (path === '/v1/presentation/slide_index') return Promise.resolve(response({ presentation_index: { presentation_id: id('presentation-b'), index: 0 } }));
+      if (path === '/v1/playlist/active') return Promise.resolve(response({ presentation: { playlist: livePlaylist, item: liveItem }, announcements: { playlist: null, item: null } }));
+      if (path === '/v1/status/slide') return Promise.resolve(response({ current: null, next: null }));
+      if (path === '/v1/status/layers') return Promise.resolve(response(layers));
+      if (path === '/v1/playlist/playlist-b') return Promise.resolve(response({ id: livePlaylist, items: [{ id: liveItem, type: 'presentation', presentation_info: { presentation_uuid: 'presentation-b', arrangement_name: 'Full' }, is_hidden: false, is_pco: false }] }));
+      if (path === '/v1/presentation/active') return Promise.resolve(response(bPresentation));
+      throw new Error(`unexpected ${path}`);
+    }));
+    let session: ProPresenterSession | null = null;
+    function Probe() { session = useProPresenterSession(); return <span>{session.connection.status}</span>; }
+    container = document.createElement('div'); document.body.append(container);
+    queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, refetchInterval: false } } });
+    root = createRoot(container);
+    await act(async () => root?.render(<QueryClientProvider client={queryClient}><ProPresenterSessionProvider settings={{ host: '172.30.1.51', port: 1025 }}><Probe /></ProPresenterSessionProvider></QueryClientProvider>));
+    await vi.waitFor(() => expect(session?.state?.playlistItem?.cacheKey).toBe('playlist-b:item-b:2:presentation-b:Full'));
+
+    const target = { index: 0 as never, groupKey: '0:B group', presentationId: 'presentation-b', playlistItemCacheKey: 'playlist-b:item-b:2:presentation-b:Full', arrangementFingerprint: bFingerprint, fetchedAt: Date.now(), verified: true };
+    await expect(session!.commands.triggerActiveGroup(target)).resolves.toBeUndefined();
+    expect(calls.filter((path) => path === '/v1/presentation/active/group/0/trigger')).toHaveLength(1);
+
+    await expect(session!.commands.triggerActiveGroup({ ...target, presentationId: 'presentation-a' })).rejects.toMatchObject({ kind: 'command' });
+    await expect(session!.commands.triggerActiveGroup({ ...target, playlistItemCacheKey: 'playlist-b:item-other:3:presentation-b:Full' })).rejects.toMatchObject({ kind: 'command' });
+    await expect(session!.commands.triggerActiveGroup({ ...target, arrangementFingerprint: 'different-arrangement' })).rejects.toMatchObject({ kind: 'command' });
+  });
+
   it('bounds a command backlog and does not execute an old ninth command later', async () => {
     const calls: string[] = [];
     const releases: Array<() => void> = [];
@@ -228,14 +264,17 @@ describe('shared command service', () => {
     root = createRoot(container);
     await act(async () => root?.render(<QueryClientProvider client={queryClient}><ProPresenterSessionProvider settings={{ host: '172.30.1.51', port: 1025 }}><Probe /></ProPresenterSessionProvider></QueryClientProvider>));
     await vi.waitFor(() => expect(session?.connection.status).toBe('connected'));
+    const refetchQueries = vi.spyOn(queryClient!, 'refetchQueries');
     await expect(session!.commands.next()).rejects.toMatchObject({ kind: 'http', path: '/v1/trigger/next' });
     await vi.waitFor(() => {
       expect(session?.connection.status).toBe('connected');
       expect(session?.commands.error).toContain('404');
       expect(session?.commands.pending).toBe(false);
     });
+    expect(refetchQueries).toHaveBeenCalledTimes(1);
     await expect(session!.commands.next()).resolves.toBeUndefined();
     expect(commandCount).toBe(2);
+    expect(refetchQueries).toHaveBeenCalledTimes(2);
     await vi.waitFor(() => expect(session?.commands.pending).toBe(false));
   });
 
@@ -246,7 +285,7 @@ describe('shared command service', () => {
       calls.push(path);
       if (path === '/v1/presentation/active/0/trigger') return Promise.resolve(new Response(null, { status: 204 }));
       if (path === '/v1/presentation/slide_index') return Promise.resolve(response({ presentation_index: { presentation_id: id('presentation-a'), index: 0 } }));
-      if (path === '/v1/playlist/active') return Promise.resolve(response(active));
+      if (path === '/v1/playlist/active') return Promise.resolve(response(emptyActive));
       if (path === '/v1/status/slide') return Promise.resolve(response({ current: null, next: null }));
       if (path === '/v1/status/layers') return Promise.resolve(response(layers));
       throw new Error(`unexpected ${path}`);
