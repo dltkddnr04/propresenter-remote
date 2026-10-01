@@ -178,7 +178,6 @@ function isActiveLayer(value: unknown): boolean {
 
 function isActivePlaylistResponse(value: unknown): value is PlaylistActiveResponse {
   if (!isObject(value)) return false;
-  if (!Object.keys(value).every((key) => key === 'presentation' || key === 'announcements')) return false;
   if (!has(value, 'presentation') && !has(value, 'announcements')) return false;
   return (!has(value, 'presentation') || value.presentation === null || isActiveLayer(value.presentation))
     && (!has(value, 'announcements') || value.announcements === null || isActiveLayer(value.announcements));
@@ -190,8 +189,8 @@ function isPresentationIndex(value: unknown): boolean {
 }
 
 function isPresentationPosition(value: unknown): value is PresentationPositionResponse {
-  if (!isObject(value) || !Object.keys(value).every((key) => key === 'presentation_index')) return false;
-  return !has(value, 'presentation_index') || value.presentation_index === null || isPresentationIndex(value.presentation_index);
+  if (!isObject(value) || !has(value, 'presentation_index')) return false;
+  return value.presentation_index === null || isPresentationIndex(value.presentation_index);
 }
 
 function isSlide(value: unknown): boolean {
@@ -199,7 +198,7 @@ function isSlide(value: unknown): boolean {
 }
 
 function isSlideStatus(value: unknown): value is SlideStatusResponse {
-  if (!isObject(value) || !Object.keys(value).every((key) => key === 'current' || key === 'next')) return false;
+  if (!isObject(value) || (!has(value, 'current') && !has(value, 'next'))) return false;
   return (!has(value, 'current') || value.current === null || isSlide(value.current))
     && (!has(value, 'next') || value.next === null || isSlide(value.next));
 }
@@ -221,8 +220,8 @@ function isPresentation(value: unknown): boolean {
 }
 
 function isActivePresentationResponse(value: unknown): value is ActivePresentationResponse {
-  if (!isObject(value) || !Object.keys(value).every((key) => key === 'presentation')) return false;
-  return !has(value, 'presentation') || value.presentation === null || isPresentation(value.presentation);
+  if (!isObject(value) || !has(value, 'presentation')) return false;
+  return value.presentation === null || isPresentation(value.presentation);
 }
 
 function isPresentationResponse(value: unknown): value is PresentationResponse {
@@ -454,7 +453,14 @@ export function isNativeProxy(): boolean {
 }
 
 export function apiBase(settings: ConnectionSettings): string {
-  return isNativeProxy() ? '' : `http://${settings.host}:${settings.port}`;
+  return isNativeProxy() ? '' : connectionUrl(settings);
+}
+
+/** Normalize the user-facing host field without accepting a second arbitrary URL. */
+export function connectionUrl(settings: ConnectionSettings): string {
+  const rawHost = settings.host.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  const host = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
+  return `http://${host}:${settings.port}`;
 }
 
 /** Transport-only client. Domain normalization belongs in propresenter.ts. */

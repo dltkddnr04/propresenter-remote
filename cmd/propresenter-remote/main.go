@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -15,7 +17,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -96,11 +97,18 @@ func runForOS(args []string, goos string, open func(string) error) error {
 	}
 	defer listener.Close()
 
-	proxyHandler := server.NewHandler(config.workerURL, config.propresenterURL, &http.Client{Timeout: outboundHTTPTimeout})
+	apiToken, err := newNativeToken()
+	if err != nil {
+		return fmt.Errorf("create native proxy session token: %w", err)
+	}
+	proxyHandler := server.NewHandlerWithToken(config.workerURL, config.propresenterURL, &http.Client{Timeout: outboundHTTPTimeout}, apiToken)
 	httpServer := &http.Server{
-		Handler:      proxyHandler,
-		ReadTimeout:  config.readTimeout,
-		WriteTimeout: config.writeTimeout,
+		Handler:           proxyHandler,
+		ReadTimeout:       config.readTimeout,
+		WriteTimeout:      config.writeTimeout,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	log.Printf("ProPresenter Remote listening on %s", listener.Addr().String())
@@ -108,7 +116,15 @@ func runForOS(args []string, goos string, open func(string) error) error {
 	if browserErr != nil {
 		return browserErr
 	}
+	urlToOpen, browserErr = nativeBootstrapURL(urlToOpen, apiToken)
+	if browserErr != nil {
+		return browserErr
+	}
 	accessURL, accessErr := lanAccessURL(listener.Addr().String())
+	if accessErr != nil {
+		return accessErr
+	}
+	accessURL, accessErr = nativeBootstrapURL(accessURL, apiToken)
 	if accessErr != nil {
 		return accessErr
 	}
@@ -304,6 +320,14 @@ func parseOptions(args []string) (options, error) {
 	return config, nil
 }
 
+func newNativeToken() (string, error) {
+	bytes := make([]byte, 32)
+	if _, err := rand.Read(bytes); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(bytes), nil
+}
+
 func validateURL(raw string) error {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -352,6 +376,17 @@ func browserURL(listenAddress string) (string, error) {
 	return fmt.Sprintf("http://127.0.0.1:%d", portNumber), nil
 }
 
+func nativeBootstrapURL(raw, token string) (string, error) {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid native bootstrap URL %q: %w", raw, err)
+	}
+	query := parsed.Query()
+	query.Set("propresenter-native-token", token)
+	parsed.RawQuery = query.Encode()
+	return parsed.String(), nil
+}
+
 func lanAccessURL(listenAddress string) (string, error) {
 	return accessURLForIPs(listenAddress, privateIPv4s())
 }
@@ -371,7 +406,6 @@ func accessURLForIPs(listenAddress string, ips []net.IP) (string, error) {
 			privateIPs = append(privateIPs, ipv4.String())
 		}
 	}
-	sort.Strings(privateIPs)
 	if len(privateIPs) > 0 {
 		return "http://" + net.JoinHostPort(privateIPs[0], port), nil
 	}
@@ -406,5 +440,34 @@ func privateIPv4s() []net.IP {
 			}
 		}
 	}
+	// Prefer the address selected by the OS default route. A lexical first
+	// address is often a VPN/VM interface and is not necessarily reachable by
+	// a phone on the active Wi-Fi/Ethernet network.
+	if preferred := defaultRouteIPv4(); preferred != nil {
+		for index, ip := range ips {
+			if ip.Equal(preferred) {
+				ips[0], ips[index] = ips[index], ips[0]
+				break
+			}
+		}
+	}
 	return ips
+}
+
+func defaultRouteIPv4() net.IP {
+	connection, err := net.DialTimeout("udp", "8.8.8.8:53", 250*time.Millisecond)
+	if err != nil {
+		return nil
+	}
+	defer connection.Close()
+	local := connection.LocalAddr().String()
+	host, _, err := net.SplitHostPort(local)
+	if err != nil {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || ip.To4() == nil || !ip.IsPrivate() {
+		return nil
+	}
+	return ip.To4()
 }

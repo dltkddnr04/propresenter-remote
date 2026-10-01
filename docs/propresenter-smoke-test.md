@@ -18,4 +18,4 @@
 14. Library presentation을 직접 실행한다. Controller의 선택 표시와 Remote의 current/next text, 미리보기, 그룹이 실제 active presentation과 일치하는지 확인한다.
 15. 같은 이름의 그룹을 두 개 만든 뒤 각 그룹을 Remote에서 누른다. 이름이 아닌 ProPresenter group index로 각각의 올바른 첫 cue가 실행되는지 확인한다.
 16. Clear 또는 slide layer를 끈 상태와 media/video input/prop을 함께 켠 상태를 각각 확인한다. slide layer가 꺼진 경우 Remote가 이전 presentation slide를 출력처럼 보이지 않으며, 합성 출력인 경우에는 이를 표시하는지 확인한다.
-17. Remote의 Next/Previous를 빠르게 연속 입력한다. 각 입력이 순서대로 ProPresenter에 전달되고, HTTP 명령 응답 순서가 보존되는지 확인한다. canonical 상태 반영은 백그라운드에서 수렴하며, ProPresenter가 204 이후 상태 반영을 지연하는 경우 최종 실제 위치가 입력 순서와 일치하는지 확인한다.
+17. Remote의 Next/Previous를 빠르게 연속 입력한다. 명령 요청은 FIFO로 전달되고, 오래된 입력은 제한된 큐 정책에 따라 거부될 수 있음을 확인한다. canonical 상태 반영은 백그라운드에서 수렴하며, ProPresenter가 204 이후 상태 반영을 지연하면 UI가 임의의 예상 index를 만들지 않고 실제 최종 위치를 표시하는지 확인한다.

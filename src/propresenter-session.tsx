@@ -3,19 +3,21 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiBase, ProPresenterApiError, ProPresenterClient } from './propresenter-client';
 import {
   CanonicalState, ConnectionSettings, LibraryPresentationContext, PlaylistItemContext, PresentationCueTarget, PresentationGroupIndex, ActivePresentationContext, PresentationContext, Slide,
-  acceptCanonicalSnapshot, asArrangementCueIndex, cueContentKey, currentCueIndex, enrichPlaylistContext, flattenSlides, isActivePlaylistContext, isCurrentContext, normalizeCanonicalState, presentationIdOf,
+  acceptCanonicalSnapshot, arrangementFingerprint, asArrangementCueIndex, cueContentKey, currentCueIndex, enrichPlaylistContext, flattenSlides, isActivePlaylistContext, isCurrentContext, normalizeCanonicalState, presentationIdOf,
   normalizeLibraries, normalizeLibraryItems, normalizePlaylistItems, normalizePlaylistTree,
 } from './propresenter';
 
 const POLLING_INTERVAL_MS = 400;
 export type Connection = { status: 'connecting' | 'connected' | 'error'; error: string | null };
+export type ActiveCueSnapshot = { slides: Slide[]; presentationId: string | null; playlistItemCacheKey: string | null; arrangementFingerprint: string; fetchedAt: number };
+export type ActiveGroupTarget = { index: PresentationGroupIndex; groupKey: string; presentationId: string; playlistItemCacheKey: string | null; arrangementFingerprint: string; fetchedAt: number };
 export type ProPresenterCommands = {
   pending: boolean; error: string | null; next: () => Promise<void>; previous: () => Promise<void>;
   triggerPresentationCue: (context: ActivePresentationContext, target: PresentationCueTarget) => Promise<void>;
   triggerPlaylistCue: (context: PlaylistItemContext, target: PresentationCueTarget) => Promise<void>;
   triggerPlaylistItem: (context: PlaylistItemContext) => Promise<void>;
   triggerLibraryCue: (context: LibraryPresentationContext, cueIndex: number) => Promise<void>;
-  triggerActiveGroup: (groupIndex: PresentationGroupIndex) => Promise<void>; clearError: () => void;
+  triggerActiveGroup: (group: PresentationGroupIndex | ActiveGroupTarget) => Promise<void>; clearError: () => void;
 };
 export type ProPresenterSession = { base: string; client: ProPresenterClient; state: CanonicalState | null; connection: Connection; commands: ProPresenterCommands };
 const SessionContext = createContext<ProPresenterSession | null>(null);
@@ -24,6 +26,10 @@ const HEALTH_GRACE_MS = 5_000;
 const PLAYLIST_TRANSITION_TIMEOUT_MS = 5_000;
 const ACTIVE_ARRANGEMENT_TIMEOUT_MS = 5_000;
 const ACTIVE_ARRANGEMENT_BASELINE_TIMEOUT_MS = 1_000;
+const COMMAND_QUEUE_LIMIT = 8;
+const COMMAND_QUEUE_MAX_AGE_MS = 3_000;
+const COMMAND_STATE_MAX_AGE_MS = 1_500;
+const COMMAND_TOTAL_DEADLINE_MS = 10_000;
 
 export function connectionHealth(root: { isError: boolean; error: unknown }, state: CanonicalState | null, lastSuccessfulPollAt: number | null, now = Date.now(), diagnostic: unknown = null): Connection {
   if (!state && lastSuccessfulPollAt === null) {
@@ -40,11 +46,26 @@ function samePosition(left: Awaited<ReturnType<ProPresenterClient['presentationP
   return a?.index === b?.index && a?.presentation_id?.uuid === b?.presentation_id?.uuid;
 }
 
+function sameActivePlaylist(left: Awaited<ReturnType<ProPresenterClient['activePlaylist']>>, right: Awaited<ReturnType<ProPresenterClient['activePlaylist']>>): boolean {
+  const a = left.presentation;
+  const b = right.presentation;
+  return a?.playlist?.uuid === b?.playlist?.uuid
+    && a?.item?.uuid === b?.item?.uuid
+    && a?.item?.index === b?.item?.index;
+}
+
 function commandFailure(message: string, path: string): ProPresenterApiError {
   return new ProPresenterApiError(message, path, null, 'command');
 }
 
-function canonicalPlaylistContextMatches(state: CanonicalState | null | undefined, context: PlaylistItemContext): boolean {
+function isTransientArrangementRead(error: unknown): boolean {
+  if (!(error instanceof ProPresenterApiError)) return false;
+  if (error.kind === 'network') return true;
+  if (error.kind !== 'http') return false;
+  return error.status === 408 || error.status === 425 || error.status === 429 || (error.status !== null && error.status >= 500);
+}
+
+function canonicalPlaylistItemMatches(state: CanonicalState | null | undefined, context: PlaylistItemContext): boolean {
   return Boolean(state
     && state.playlistId === context.playlistId
     && state.playlistItemId === context.playlistItemId
@@ -75,24 +96,12 @@ function neighborMatches(target: PresentationCueTarget, slide: Slide): boolean {
  * itself is only useful as transition evidence when it is stable and differs
  * from the arrangement observed before activating the playlist item.
  */
-function arrangementFingerprint(slides: Slide[]): string {
-  return JSON.stringify(slides.map((slide) => [
-    slide.cueUuid,
-    slide.groupName,
-    slide.groupOccurrence,
-    slide.slideOffset,
-    cueContentKey(slide),
-    slide.previousCueKey,
-    slide.nextCueKey,
-  ]));
-}
-
-async function readActiveArrangementBaseline(client: ProPresenterClient): Promise<string> {
+async function readActiveArrangementBaseline(client: ProPresenterClient): Promise<{ fingerprint: string; presentationId: string | null }> {
   const controller = new AbortController();
   const timeout = globalThis.setTimeout(() => controller.abort(), ACTIVE_ARRANGEMENT_BASELINE_TIMEOUT_MS);
   try {
     const response = await client.activePresentation(controller.signal);
-    return arrangementFingerprint(flattenSlides(response, 'active-arrangement'));
+    return { fingerprint: arrangementFingerprint(flattenSlides(response, 'active-arrangement')), presentationId: presentationIdOf(response) };
   } finally {
     globalThis.clearTimeout(timeout);
   }
@@ -164,19 +173,27 @@ export function resolveActiveCueIndex(context: PlaylistItemContext, target: Pres
 export async function readSnapshot(client: ProPresenterClient, revision: number, signal?: AbortSignal, onStatusDiagnostic?: (error: unknown | null) => void): Promise<CanonicalState> {
   // Position and playlist identity are required. Slide/layer status improves output
   // fidelity but must not make a healthy control session appear disconnected.
-  const diagnostic = (error: unknown) => { if (signal?.aborted) throw error; onStatusDiagnostic?.(error); return null; };
+  const diagnostic = (error: unknown) => { if (signal?.aborted) throw error; return null; };
   // One immediate retry resolves the common boundary case without composing
   // fields from different moments. If both samples move, report only the
   // final authoritative position; the next poll fills in its paired metadata.
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const position = await client.presentationPosition(signal);
+    let statusError: unknown | null = null;
+    let layerError: unknown | null = null;
     const [activePlaylist, status, layers] = await Promise.all([
       client.activePlaylist(signal),
-      client.slideStatus(signal).then((value) => { onStatusDiagnostic?.(null); return value; }).catch(diagnostic),
-      client.layerStatus(signal).catch(diagnostic),
+      client.slideStatus(signal).catch((error) => { statusError = error; return diagnostic(error); }),
+      client.layerStatus(signal).catch((error) => { layerError = error; return diagnostic(error); }),
     ]);
-    const verifiedPosition = await client.presentationPosition(signal);
-    if (samePosition(position, verifiedPosition)) return normalizeCanonicalState({ revision, position, activePlaylist, status, layers });
+    onStatusDiagnostic?.(statusError ?? layerError);
+    const [verifiedPosition, verifiedActivePlaylist] = await Promise.all([
+      client.presentationPosition(signal),
+      client.activePlaylist(signal),
+    ]);
+    if (samePosition(position, verifiedPosition) && sameActivePlaylist(activePlaylist, verifiedActivePlaylist)) {
+      return normalizeCanonicalState({ revision, position: verifiedPosition, activePlaylist: verifiedActivePlaylist, status, layers });
+    }
     if (attempt === 1) {
       return normalizeCanonicalState({ revision, position: verifiedPosition, activePlaylist: { presentation: null, announcements: null } as typeof activePlaylist, status: null, layers: null });
     }
@@ -243,12 +260,22 @@ export function ProPresenterSessionProvider({ settings, children }: { settings: 
       });
       commandReconciliation.current = tracked;
     };
-    const run = async (command: () => Promise<void>) => {
+    const run = async (command: (deadline: number) => Promise<void>) => {
+      if (queuedCommands.current >= COMMAND_QUEUE_LIMIT) {
+        const error = commandFailure('명령이 너무 빠르게 쌓였습니다. 잠시 후 다시 시도해 주세요.', '/v1/trigger');
+        setCommandError(error.message);
+        throw error;
+      }
+      const enqueuedAt = Date.now();
+      const commandDeadline = enqueuedAt + COMMAND_TOTAL_DEADLINE_MS;
       queuedCommands.current += 1; setPending(true);
       const execute = async () => {
         setCommandError(null);
         try {
-          await command();
+          if (Date.now() - enqueuedAt > COMMAND_QUEUE_MAX_AGE_MS) {
+            throw commandFailure('오래된 명령은 실행하지 않았습니다. 현재 상태를 확인한 뒤 다시 시도해 주세요.', '/v1/trigger');
+          }
+          await command(commandDeadline);
           // Keep the HTTP command queue FIFO, but do not make the next input
           // wait for the complete canonical read. ProPresenter remains the
           // source of truth; this coalesced read reconciles the UI in the
@@ -258,6 +285,7 @@ export function ProPresenterSessionProvider({ settings, children }: { settings: 
           setCommandError(error instanceof Error ? error.message : 'ProPresenter 명령을 전달할 수 없습니다.');
           throw error;
         } finally {
+          scheduleReconciliation();
           queuedCommands.current -= 1;
           setPending(queuedCommands.current > 0);
         }
@@ -266,9 +294,9 @@ export function ProPresenterSessionProvider({ settings, children }: { settings: 
       commandTail.current = result.catch(() => undefined);
       return result;
     };
-    const waitForPlaylistContext = (context: PlaylistItemContext): Promise<CanonicalState> => {
+    const waitForPlaylistContext = (context: PlaylistItemContext, commandDeadline: number): Promise<CanonicalState> => {
       const current = queryClient.getQueryData<CanonicalState>(sessionKey(base)) ?? latestState.current;
-      if (canonicalPlaylistContextMatches(current, context)) return Promise.resolve(current!);
+      if (canonicalPlaylistItemMatches(current, context)) return Promise.resolve(current!);
       return new Promise<CanonicalState>((resolve, reject) => {
         let settled = false;
         let timeout: ReturnType<typeof globalThis.setTimeout> | undefined;
@@ -281,40 +309,47 @@ export function ProPresenterSessionProvider({ settings, children }: { settings: 
         };
         const unsubscribe = queryClient.getQueryCache().subscribe(() => {
           const candidate = queryClient.getQueryData<CanonicalState>(sessionKey(base));
-          if (canonicalPlaylistContextMatches(candidate, context)) finish(() => resolve(candidate!));
+          if (canonicalPlaylistItemMatches(candidate, context)) finish(() => resolve(candidate!));
         });
+        const timeoutMs = Math.min(PLAYLIST_TRANSITION_TIMEOUT_MS, Math.max(1, commandDeadline - Date.now()));
         timeout = globalThis.setTimeout(() => finish(() => reject(commandFailure(
           '재생목록 항목 전환을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.',
           `/v1/playlist/${encodeURIComponent(context.playlistId)}/${context.playlistItemIndex}/trigger`,
-        ))), PLAYLIST_TRANSITION_TIMEOUT_MS);
+        ))), timeoutMs);
         // Trigger one immediate canonical read. The normal 400ms poll remains
         // the fallback, while the cache subscription above accepts whichever
         // authoritative snapshot arrives first.
         void queryClient.refetchQueries({ queryKey: sessionKey(base), type: 'active' }).catch(() => undefined);
         const candidate = queryClient.getQueryData<CanonicalState>(sessionKey(base));
-        if (canonicalPlaylistContextMatches(candidate, context)) finish(() => resolve(candidate!));
+        if (canonicalPlaylistItemMatches(candidate, context)) finish(() => resolve(candidate!));
       });
     };
-    const triggerPlaylistCue = async (context: PlaylistItemContext, target: PresentationCueTarget) => {
+    const triggerPlaylistCue = async (context: PlaylistItemContext, target: PresentationCueTarget, commandDeadline: number) => {
       if (!context.presentationId) throw commandFailure('프레젠테이션이 아닌 재생목록 항목은 cue를 실행할 수 없습니다.', `/v1/playlist/${encodeURIComponent(context.playlistId)}/${context.playlistItemIndex}/trigger`);
       const cachedState = queryClient.getQueryData<CanonicalState>(sessionKey(base));
-      const alreadyActive = isActivePlaylistContext(latestState.current, context) || canonicalPlaylistContextMatches(cachedState, context);
-      let baselineFingerprint: string | null = null;
+      const alreadyActive = isActivePlaylistContext(latestState.current, context) || isCurrentContext(cachedState, context);
+      const needsActiveArrangementEvidence = alreadyActive && context.source === 'playlist' && context.arrangementName !== null;
+      if (needsActiveArrangementEvidence && !target.sourceArrangementFingerprint) {
+        throw commandFailure('현재 playlist arrangement의 최신 snapshot이 없어 cue를 안전하게 실행하지 않았습니다.', '/v1/presentation/active/{index}/trigger');
+      }
+      let baseline: { fingerprint: string; presentationId: string | null } | null = null;
       if (!alreadyActive) {
         // Capture the arrangement before the playlist transition. This is the
         // only safe way to reject a UUID-less stale payload that happens to
         // contain the same text as the requested cue.
         try {
-          baselineFingerprint = await readActiveArrangementBaseline(client);
+          baseline = await readActiveArrangementBaseline(client);
         } catch {
           // A missing baseline is deliberately conservative: an ID-less
           // payload after activation will not be trusted without it.
         }
+        if (Date.now() >= commandDeadline) throw commandFailure('명령 처리 시간이 초과되어 실행을 중단했습니다.', '/v1/playlist/{playlist_id}/{index}/trigger');
         await client.triggerPlaylistItem(context.playlistId, context.playlistItemIndex);
-        await waitForPlaylistContext(context);
+        await waitForPlaylistContext(context, commandDeadline);
       }
-      const deadline = Date.now() + ACTIVE_ARRANGEMENT_TIMEOUT_MS;
+      const deadline = Math.min(Date.now() + ACTIVE_ARRANGEMENT_TIMEOUT_MS, commandDeadline);
       let cueIndex: number | null = null;
+      let resolvedFingerprint: string | null = null;
       let unknownFingerprint: string | null = null;
       let unknownStableReads = 0;
       while (Date.now() < deadline && cueIndex === null) {
@@ -325,14 +360,47 @@ export function ProPresenterSessionProvider({ settings, children }: { settings: 
           const activePresentation = await client.activePresentation(abortController.signal);
           const activeSlides = flattenSlides(activePresentation, 'active-arrangement');
           const activeId = presentationIdOf(activePresentation);
+          const requiresArrangementEvidence = Boolean(
+            !alreadyActive && context.arrangementName !== null && (baseline === null || baseline.presentationId === context.presentationId),
+          );
+          const alreadyActiveArrangementFingerprint = needsActiveArrangementEvidence
+            ? target.sourceArrangementFingerprint ?? null
+            : null;
           if (activeId && activeId !== context.presentationId) {
             // The playlist item transition has been observed, but the active
             // presentation endpoint is still one state behind. Do not resolve
             // a cue against the old presentation.
             unknownFingerprint = null;
             unknownStableReads = 0;
-          } else if (activeId === null && !alreadyActive) {
-            if (baselineFingerprint === null) {
+          } else if (alreadyActiveArrangementFingerprint !== null) {
+            // Canonical playlist/item state can lead the active-presentation
+            // endpoint during an external or queued transition. A matching
+            // presentation UUID is not enough when the same UUID is used by
+            // more than one playlist arrangement. The rendered target carries
+            // the arrangement snapshot it came from; wait for that exact
+            // snapshot instead of resolving against stale same-UUID data.
+            const fingerprint = arrangementFingerprint(activeSlides);
+            if (activeId && activeId !== context.presentationId) {
+              unknownFingerprint = null;
+              unknownStableReads = 0;
+            } else if (fingerprint === alreadyActiveArrangementFingerprint) {
+              if (unknownFingerprint === fingerprint) unknownStableReads += 1;
+              else {
+                unknownFingerprint = fingerprint;
+                unknownStableReads = 1;
+              }
+              if (unknownStableReads >= 2) {
+                const resolution = resolveActiveCueIndex(context, target, activeSlides);
+                if (resolution.status === 'matched') { cueIndex = resolution.cueIndex; resolvedFingerprint = fingerprint; }
+                else if (resolution.status === 'ambiguous') throw commandFailure('활성 arrangement에서 선택한 cue를 하나로 식별할 수 없습니다.', '/v1/presentation/active/{index}/trigger');
+                else throw commandFailure('선택한 cue를 현재 활성 arrangement에서 안전하게 식별할 수 없습니다.', '/v1/presentation/active/{index}/trigger');
+              }
+            } else {
+              unknownFingerprint = null;
+              unknownStableReads = 0;
+            }
+          } else if (!alreadyActive && (activeId === null || requiresArrangementEvidence)) {
+            if (baseline === null) {
               // Without a pre-transition baseline there is no evidence that
               // this ID-less payload is the newly activated item. Never turn
               // a coincidental cue match into a live trigger.
@@ -340,7 +408,7 @@ export function ProPresenterSessionProvider({ settings, children }: { settings: 
               unknownStableReads = 0;
             } else {
               const fingerprint = arrangementFingerprint(activeSlides);
-              if (fingerprint === baselineFingerprint) {
+              if (fingerprint === baseline.fingerprint) {
                 // This is still the pre-transition arrangement. Even a unique
                 // cue match is unsafe until the active payload changes.
                 unknownFingerprint = null;
@@ -355,7 +423,7 @@ export function ProPresenterSessionProvider({ settings, children }: { settings: 
                 // changed response can still be an in-flight transition.
                 if (unknownStableReads >= 2) {
                   const resolution = resolveActiveCueIndex(context, target, activeSlides);
-                  if (resolution.status === 'matched') cueIndex = resolution.cueIndex;
+                  if (resolution.status === 'matched') { cueIndex = resolution.cueIndex; resolvedFingerprint = fingerprint; }
                   else if (resolution.status === 'ambiguous') {
                     throw commandFailure('활성 arrangement에서 선택한 cue를 하나로 식별할 수 없습니다.', '/v1/presentation/active/{index}/trigger');
                   } else {
@@ -364,9 +432,17 @@ export function ProPresenterSessionProvider({ settings, children }: { settings: 
                 }
               }
             }
+          } else if (activeId === null && alreadyActive && context.source === 'playlist') {
+            // A canonical playlist item does not identify the arrangement in
+            // /presentation/active. When that endpoint omits its UUID, a
+            // stale payload from another arrangement cannot be distinguished
+            // from the requested item. Refuse the numeric trigger instead of
+            // risking the wrong cue. A failed command is safer than using a
+            // numeric index against an unscoped active payload.
+            throw commandFailure('활성 arrangement의 identity를 확인하지 못해 cue를 실행하지 않았습니다.', '/v1/presentation/active/{index}/trigger');
           } else {
             const resolution = resolveActiveCueIndex(context, target, activeSlides);
-            if (resolution.status === 'matched') cueIndex = resolution.cueIndex;
+            if (resolution.status === 'matched') { cueIndex = resolution.cueIndex; resolvedFingerprint = arrangementFingerprint(activeSlides); }
             else if (resolution.status === 'ambiguous') {
               throw commandFailure('활성 arrangement에서 선택한 cue를 하나로 식별할 수 없습니다.', '/v1/presentation/active/{index}/trigger');
             } else if (activeId === context.presentationId || activeId === null) {
@@ -375,6 +451,10 @@ export function ProPresenterSessionProvider({ settings, children }: { settings: 
           }
         } catch (error) {
           if (Date.now() >= deadline) break;
+          if (isTransientArrangementRead(error)) {
+            await new Promise((resolve) => globalThis.setTimeout(resolve, Math.min(100, deadline - Date.now())));
+            continue;
+          }
           throw error;
         } finally {
           globalThis.clearTimeout(timeout);
@@ -382,20 +462,69 @@ export function ProPresenterSessionProvider({ settings, children }: { settings: 
         if (cueIndex === null && Date.now() < deadline) await new Promise((resolve) => globalThis.setTimeout(resolve, Math.min(100, deadline - Date.now())));
       }
       if (cueIndex === null) throw commandFailure('선택한 cue를 현재 활성 arrangement에서 안전하게 식별할 수 없습니다.', '/v1/presentation/active/{index}/trigger');
+      const finalPosition = await client.presentationPosition();
+      if (finalPosition.presentation_index?.presentation_id?.uuid !== context.presentationId) {
+        throw commandFailure('cue 실행 직전에 현재 presentation이 변경되어 실행하지 않았습니다.', '/v1/presentation/active/{index}/trigger');
+      }
+      const finalPlaylist = await client.activePlaylist();
+      if (finalPlaylist.presentation?.playlist?.uuid !== context.playlistId || finalPlaylist.presentation?.item?.uuid !== context.playlistItemId || finalPlaylist.presentation?.item?.index !== context.playlistItemIndex) {
+        throw commandFailure('cue 실행 직전에 재생목록 항목이 변경되어 실행하지 않았습니다.', '/v1/presentation/active/{index}/trigger');
+      }
+      const finalActive = await client.activePresentation();
+      const finalActiveId = presentationIdOf(finalActive);
+      const finalFingerprint = arrangementFingerprint(flattenSlides(finalActive, 'active-arrangement'));
+      if ((finalActiveId && finalActiveId !== context.presentationId) || (resolvedFingerprint !== null && finalFingerprint !== resolvedFingerprint)) {
+        throw commandFailure('cue 실행 직전에 active arrangement가 변경되어 실행하지 않았습니다.', '/v1/presentation/active/{index}/trigger');
+      }
       // This endpoint takes an arrangement cue index. The playlist-scoped
       // endpoint takes a playlist item index and must not be used here.
+      if (Date.now() >= commandDeadline) throw commandFailure('명령 처리 시간이 초과되어 실행을 중단했습니다.', '/v1/presentation/active/{index}/trigger');
       await client.triggerActiveArrangementCue(cueIndex);
+    };
+    const freshState = async (path: string, requireSlideOutput = false): Promise<CanonicalState> => {
+      let current = queryClient.getQueryData<CanonicalState>(sessionKey(base)) ?? latestState.current;
+      if (!current || Date.now() - current.observedAt > COMMAND_STATE_MAX_AGE_MS) {
+        await queryClient.refetchQueries({ queryKey: sessionKey(base), type: 'active' }).catch(() => undefined);
+        current = queryClient.getQueryData<CanonicalState>(sessionKey(base)) ?? latestState.current;
+      }
+      if (!current || Date.now() - current.observedAt > COMMAND_STATE_MAX_AGE_MS) throw commandFailure('현재 ProPresenter 상태가 오래되어 명령을 안전하게 실행할 수 없습니다.', path);
+      if (requireSlideOutput && current.outputLayers?.slide !== true) throw commandFailure('슬라이드 출력 상태를 확인하지 못해 명령을 실행하지 않았습니다.', path);
+      return current;
+    };
+    const revalidatePresentation = async (presentationId: string, path: string) => {
+      const position = await client.presentationPosition();
+      const actual = position.presentation_index?.presentation_id?.uuid ?? null;
+      if (actual !== presentationId) throw commandFailure('명령 직전에 현재 presentation이 변경되어 실행하지 않았습니다.', path);
     };
     return {
       pending, error: commandError, next: () => run(() => client.next()), previous: () => run(() => client.previous()),
       triggerPresentationCue: (context, target) => run(async () => {
-        if (!isCurrentContext(latestState.current, context)) throw commandFailure('현재 출력과 다른 presentation의 cue는 실행할 수 없습니다.', `/v1/presentation/active/${target.cueIndex}/trigger`);
+        const path = `/v1/presentation/active/${target.cueIndex}/trigger`;
+        const current = await freshState(path, true);
+        if (!isCurrentContext(current, context)) throw commandFailure('현재 출력과 다른 presentation의 cue는 실행할 수 없습니다.', path);
+        await revalidatePresentation(context.presentationId, path);
         await client.triggerActiveArrangementCue(target.cueIndex);
       }),
-      triggerPlaylistCue: (context, target) => run(() => triggerPlaylistCue(context, target)),
+      triggerPlaylistCue: (context, target) => run((deadline) => triggerPlaylistCue(context, target, deadline)),
       triggerPlaylistItem: (context) => run(() => client.triggerPlaylistItem(context.playlistId, context.playlistItemIndex)),
-      triggerLibraryCue: (context, cueIndex) => run(() => client.triggerLibraryCue(context.libraryId, context.presentationId, cueIndex)),
-      triggerActiveGroup: (groupIndex) => run(() => client.triggerActivePresentationGroup(String(groupIndex))), clearError: () => setCommandError(null),
+      triggerLibraryCue: (context, cueIndex) => run(() => client.triggerLibraryCue(context.libraryName || context.libraryId, context.presentationId, cueIndex)),
+      triggerActiveGroup: (group) => run(async () => {
+        const path = `/v1/presentation/active/group/${typeof group === 'number' ? group : group.index}/trigger`;
+        const current = await freshState(path, true);
+        const target = typeof group === 'number' ? null : group;
+        if (target && (current.presentationId !== target.presentationId || (current.playlistItem?.cacheKey ?? null) !== target.playlistItemCacheKey)) {
+          throw commandFailure('화면이 전환 중이어서 이전 presentation의 그룹을 실행하지 않았습니다.', path);
+        }
+        if (target) {
+          await revalidatePresentation(target.presentationId, path);
+          const active = await client.activePresentation();
+          const activeId = presentationIdOf(active);
+          const activeSlides = flattenSlides(active, 'active-arrangement');
+          const groupExists = activeSlides.some((slide) => slide.groupKey === target.groupKey && slide.groupIndex === target.index);
+          if ((activeId && activeId !== target.presentationId) || arrangementFingerprint(activeSlides) !== target.arrangementFingerprint || !groupExists) throw commandFailure('현재 active arrangement에서 선택한 그룹을 확인하지 못했습니다.', path);
+        }
+        await client.triggerActivePresentationGroup(String(typeof group === 'number' ? group : group.index));
+      }), clearError: () => setCommandError(null),
     };
   }, [base, client, commandError, pending, queryClient]);
   const value = useMemo(() => ({ base, client, state, connection, commands }), [base, client, state, connection, commands]);
@@ -406,15 +535,18 @@ export function useProPresenterSession(): ProPresenterSession { const session = 
 export function usePlaylists() { const { base, client } = useProPresenterSession(); return useQuery({ queryKey: ['propresenter-playlists', base], queryFn: ({ signal }) => client.playlists(signal).then(normalizePlaylistTree), retry: 1, refetchInterval: 5_000 }); }
 export function usePlaylistItems(playlistId: string | null, enabled = true) { const { base, client } = useProPresenterSession(); return useQuery({ queryKey: ['propresenter-playlist-items', base, playlistId], queryFn: ({ signal }) => client.playlist(playlistId!, signal).then(normalizePlaylistItems), enabled: enabled && Boolean(playlistId), retry: 1, refetchInterval: enabled ? 5_000 : false }); }
 export function useLibraries() { const { base, client } = useProPresenterSession(); return useQuery({ queryKey: ['propresenter-libraries', base], queryFn: ({ signal }) => client.libraries(signal).then(normalizeLibraries), retry: 1, refetchInterval: 5_000 }); }
-export function useLibraryItems(libraryId: string | null, enabled = true) { const { base, client } = useProPresenterSession(); return useQuery({ queryKey: ['propresenter-library-items', base, libraryId], queryFn: ({ signal }) => client.library(libraryId!, signal).then(normalizeLibraryItems), enabled: enabled && Boolean(libraryId), retry: 1, refetchInterval: enabled ? 5_000 : false }); }
+export function useLibraryItems(libraryId: string | null, libraryName: string | null = null, enabled = true) { const { base, client } = useProPresenterSession(); const requestId = libraryName || libraryId; return useQuery({ queryKey: ['propresenter-library-items', base, libraryId, requestId], queryFn: ({ signal }) => client.library(requestId!, signal).then(normalizeLibraryItems).catch((error) => libraryName && libraryId && error instanceof ProPresenterApiError && error.status === 404 ? client.library(libraryId, signal).then(normalizeLibraryItems) : Promise.reject(error)), enabled: enabled && Boolean(requestId), retry: 1, refetchInterval: enabled ? 5_000 : false }); }
 
 export function usePresentationCues(context: PresentationContext | null | undefined, options: { enabled?: boolean } = {}) {
-  const { base, client, state } = useProPresenterSession(); const activeArrangement = isCurrentContext(state, context);
-  return useQuery({ queryKey: ['propresenter-presentation-cues', base, context?.cacheKey, activeArrangement ? 'active-arrangement' : 'presentation'], queryFn: ({ signal }) => activeArrangement ? client.activePresentation(signal).then((response) => flattenSlides(response, 'active-arrangement')) : client.presentation(context!.presentationId!, signal).then((response) => flattenSlides(response, 'presentation')), enabled: Boolean(context?.presentationId) && options.enabled !== false, placeholderData: (previousData) => previousData, retry: 1, refetchInterval: activeArrangement ? 1_500 : 5_000 });
+  const { base, client, state } = useProPresenterSession(); const activeArrangement = isCurrentContext(state, context); const cacheIdentity = activeArrangement ? context?.cacheKey : context?.presentationId;
+  // Generic presentation details are independent of the playlist item. Share
+  // that cache across repeated UUIDs, while active arrangement data remains
+  // playlist-item scoped and therefore cannot leak between arrangements.
+  return useQuery({ queryKey: ['propresenter-presentation-cues', base, cacheIdentity, activeArrangement ? 'active-arrangement' : 'presentation'], queryFn: ({ signal }) => activeArrangement ? client.activePresentation(signal).then((response) => flattenSlides(response, 'active-arrangement')) : client.presentation(context!.presentationId!, signal).then((response) => flattenSlides(response, 'presentation')), enabled: Boolean(context?.presentationId) && options.enabled !== false, placeholderData: (previousData) => previousData, retry: 1, staleTime: activeArrangement ? 0 : 30_000, refetchInterval: activeArrangement ? 1_500 : false });
 }
 export function useActivePresentationCues() {
-  const { base, client, state } = useProPresenterSession(); const enabled = Boolean(state?.presentationId) && state?.outputLayers?.slide !== false;
-  return useQuery({ queryKey: ['propresenter-active-presentation-cues', base, state?.presentationId, state?.playlistItem?.cacheKey ?? 'unscoped'], queryFn: ({ signal }) => client.activePresentation(signal).then((response) => flattenSlides(response, 'active-arrangement')), enabled, placeholderData: (previousData) => previousData, retry: 1, refetchInterval: 1_500 });
+  const { base, client, state } = useProPresenterSession(); const enabled = Boolean(state?.presentationId) && state?.outputLayers?.slide === true;
+  return useQuery<ActiveCueSnapshot>({ queryKey: ['propresenter-active-presentation-cues', base, state?.presentationId, state?.playlistItem?.cacheKey ?? 'unscoped'], queryFn: ({ signal }) => client.activePresentation(signal).then((response) => { const slides = flattenSlides(response, 'active-arrangement'); return { slides, presentationId: presentationIdOf(response), playlistItemCacheKey: state?.playlistItem?.cacheKey ?? null, arrangementFingerprint: arrangementFingerprint(slides), fetchedAt: Date.now() }; }), enabled, placeholderData: (previousData) => previousData, retry: 1, refetchInterval: 1_500 });
 }
 export function playlistThumbnailUrl(base: string, context: PlaylistItemContext, cueIndex: number, quality: string): string { return `${base}/v1/playlist/${encodeURIComponent(context.playlistId)}/${context.playlistItemIndex}/thumbnail/${cueIndex}?quality=${quality}`; }
 export function activePlaylistThumbnailUrl(base: string, context: PlaylistItemContext, cueIndex: number, quality: string): string { return `${base}/v1/playlist/active/presentation/${context.playlistItemIndex}/thumbnail/${cueIndex}?quality=${quality}`; }

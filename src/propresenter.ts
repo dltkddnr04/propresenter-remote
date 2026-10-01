@@ -30,7 +30,7 @@ export type PlaylistItemContext = {
   source: 'playlist'; playlistId: string; playlistName: string; playlistItemId: string; playlistItemIndex: PlaylistItemIndex;
   presentationId: string | null; arrangementName: string | null; kind: PlaylistItemKind; name: string; cacheKey: string;
 };
-export type LibraryPresentationContext = { source: 'library'; libraryId: string; presentationId: string; name: string; cacheKey: string };
+export type LibraryPresentationContext = { source: 'library'; libraryId: string; libraryName: string; presentationId: string; name: string; cacheKey: string };
 /** A presentation currently live outside a playlist context (for example a direct Library trigger). */
 export type ActivePresentationContext = { source: 'active'; presentationId: string; name: string; cacheKey: string };
 export type PresentationContext = PlaylistItemContext | LibraryPresentationContext | ActivePresentationContext;
@@ -46,7 +46,7 @@ export type CanonicalState = {
 };
 export type Playlist = { id: string; name: string; depth: number };
 export type Library = { id: string; name: string };
-export type PlaylistItem = { id: string | null; index: PlaylistItemIndex; name: string; type: PlaylistItemKind; presentationId: string | null; arrangementName: string | null };
+export type PlaylistItem = { id: string | null; index: PlaylistItemIndex; name: string; type: PlaylistItemKind; presentationId: string | null; arrangementName: string | null; isHidden: boolean };
 export type LibraryPresentation = { id: string; name: string };
 export type Slide = {
   cueIndex: PresentationCueIndex | ArrangementCueIndex;
@@ -61,9 +61,14 @@ export type Slide = {
   /** Content fingerprints of immediate siblings, used only as reconciliation hints. */
   previousCueKey: string | null;
   nextCueKey: string | null;
+  /** Runtime/OpenAPI slide enablement. It is preserved for diagnostics; cue indexes remain wire indexes. */
+  enabled: boolean | null;
 };
 /** Identity carried from a rendered cue into the shared command layer. */
-export type PresentationCueTarget = Pick<Slide, 'cueIndex' | 'text' | 'notes' | 'label' | 'groupName' | 'groupKey' | 'cueUuid' | 'groupOccurrence' | 'slideOffset' | 'previousCueKey' | 'nextCueKey'>;
+export type PresentationCueTarget = Pick<Slide, 'cueIndex' | 'text' | 'notes' | 'label' | 'groupName' | 'groupKey' | 'cueUuid' | 'groupOccurrence' | 'slideOffset' | 'previousCueKey' | 'nextCueKey'> & {
+  /** Optional snapshot identity. Required when a playlist arrangement must be verified without a new item transition. */
+  sourceArrangementFingerprint?: string;
+};
 
 export function acceptCanonicalSnapshot(previous: CanonicalState | null, candidate: CanonicalState): CanonicalState {
   return previous && candidate.revision < previous.revision ? previous : candidate;
@@ -98,7 +103,7 @@ export function normalizePlaylistTree(response: PlaylistTreeResponse): Playlist[
   walk(response, 0); return result;
 }
 export function normalizePlaylistItems(response: PlaylistResponse): PlaylistItem[] {
-  return response.items.map((item) => ({ id: identifier(item.id), index: asPlaylistItemIndex(item.id.index)!, name: nameOf(item.id, '이름 없는 항목'), type: item.type, presentationId: item.presentation_info?.presentation_uuid ?? null, arrangementName: item.presentation_info?.arrangement_name ?? null }));
+  return response.items.map((item) => ({ id: identifier(item.id), index: asPlaylistItemIndex(item.id.index)!, name: nameOf(item.id, '이름 없는 항목'), type: item.type, presentationId: item.presentation_info?.presentation_uuid ?? null, arrangementName: item.presentation_info?.arrangement_name ?? null, isHidden: item.is_hidden === true }));
 }
 export function playlistItemContext(playlist: Pick<Playlist, 'id' | 'name'>, item: PlaylistItem): PlaylistItemContext | null {
   if (!item.id) return null;
@@ -106,7 +111,7 @@ export function playlistItemContext(playlist: Pick<Playlist, 'id' | 'name'>, ite
 }
 export function normalizeLibraries(response: LibrariesResponse): Library[] { return response.map((item) => ({ id: item.id.uuid, name: item.id.name })); }
 export function normalizeLibraryItems(response: LibraryResponse): LibraryPresentation[] { return response.items.map((item) => ({ id: item.uuid, name: item.name })); }
-export function libraryPresentationContext(libraryId: string, item: LibraryPresentation): LibraryPresentationContext { return { source: 'library', libraryId, presentationId: item.id, name: item.name, cacheKey: `${libraryId}:${item.id}` }; }
+export function libraryPresentationContext(libraryId: string, item: LibraryPresentation, libraryName = ''): LibraryPresentationContext { return { source: 'library', libraryId, libraryName, presentationId: item.id, name: item.name, cacheKey: `${libraryId}:${item.id}` }; }
 export function activePresentationContext(presentationId: string, name: string | null): ActivePresentationContext { return { source: 'active', presentationId, name: name || '현재 프레젠테이션', cacheKey: `active:${presentationId}` }; }
 /** Keeps the active playlist presentation visible while its detail query is loading. */
 export function activePlaylistPresentationContext(state: CanonicalState): PlaylistItemContext | null {
@@ -132,7 +137,8 @@ export function isCurrentContext(state: CanonicalState | null | undefined, conte
   if (!state || !context) return false;
   if (context.source === 'active') return state.presentationId === context.presentationId;
   if (context.source !== 'playlist') return state.playlistId === null && state.playlistItemId === null && state.presentationId === context.presentationId;
-  return state.playlistId === context.playlistId && state.playlistItemId === context.playlistItemId && state.playlistItemIndex === context.playlistItemIndex && state.presentationId === context.presentationId;
+  return state.playlistId === context.playlistId && state.playlistItemId === context.playlistItemId && state.playlistItemIndex === context.playlistItemIndex && state.presentationId === context.presentationId
+    && (context.arrangementName === null || context.arrangementName === state.arrangementName);
 }
 export function currentCueIndex(state: CanonicalState | null | undefined, context: PresentationContext | null | undefined): ArrangementCueIndex | null { return isCurrentContext(state, context) ? state!.slideIndex : null; }
 /** Playlist/item identity used before a playlist cue command may target the active arrangement. */
@@ -151,6 +157,23 @@ export function cueContentKey(target: Pick<Slide, 'text' | 'notes' | 'label'>): 
   return [target.text, target.notes, target.label].map((value) => value.replace(/\s+/g, ' ').trim()).join('\u001f');
 }
 
+/**
+ * Structural identity for one active arrangement snapshot. This is transition
+ * evidence, not a persistent arrangement ID: identical arrangements can still
+ * collide and must not be treated as proof of playlist-item identity.
+ */
+export function arrangementFingerprint(slides: readonly Slide[]): string {
+  return JSON.stringify(slides.map((slide) => [
+    slide.cueUuid,
+    slide.groupName,
+    slide.groupOccurrence,
+    slide.slideOffset,
+    cueContentKey(slide),
+    slide.previousCueKey,
+    slide.nextCueKey,
+  ]));
+}
+
 /** Reads the active presentation identity when that runtime includes it. */
 export function presentationIdOf(response: PresentationResponse | ActivePresentationResponse): string | null {
   const candidate: unknown = response && typeof response === 'object' && 'presentation' in response ? response.presentation : response;
@@ -161,7 +184,7 @@ export function presentationIdOf(response: PresentationResponse | ActivePresenta
 export function flattenSlides(response: PresentationResponse | ActivePresentationResponse, scope: 'presentation' | 'active-arrangement'): Slide[] {
   const candidate: unknown = response && typeof response === 'object' && 'presentation' in response ? response.presentation : response;
   if (!candidate || typeof candidate !== 'object' || !('groups' in candidate) || !Array.isArray(candidate.groups)) return [];
-  const presentation = candidate as { groups: ReadonlyArray<{ name: string; color: unknown; slides: ReadonlyArray<{ text: string; notes: string; label: string; uuid?: unknown; id?: unknown }> }> };
+  const presentation = candidate as { groups: ReadonlyArray<{ name: string; color: unknown; slides: ReadonlyArray<{ text: string; notes: string; label: string; uuid?: unknown; id?: unknown; enabled?: unknown }> }> };
   const uuidOf = (slide: { uuid?: unknown; id?: unknown }): string | null => {
     if (typeof slide.uuid === 'string' && slide.uuid) return slide.uuid;
     if (slide.id && typeof slide.id === 'object' && 'uuid' in slide.id && typeof slide.id.uuid === 'string' && slide.id.uuid) return slide.id.uuid;
@@ -179,6 +202,7 @@ export function flattenSlides(response: PresentationResponse | ActivePresentatio
       cueUuid: uuidOf(slide), groupOccurrence, slideOffset,
       previousCueKey: slideOffset > 0 ? cueContentKey(group.slides[slideOffset - 1]) : null,
       nextCueKey: slideOffset + 1 < group.slides.length ? cueContentKey(group.slides[slideOffset + 1]) : null,
+      enabled: typeof slide.enabled === 'boolean' ? slide.enabled : null,
     }));
   });
 }

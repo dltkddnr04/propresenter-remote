@@ -135,6 +135,16 @@ func TestBrowserURL(t *testing.T) {
 	}
 }
 
+func TestNativeBootstrapURL(t *testing.T) {
+	got, err := nativeBootstrapURL("http://127.0.0.1:8787", "random-session-token")
+	if err != nil {
+		t.Fatalf("nativeBootstrapURL() error = %v", err)
+	}
+	if got != "http://127.0.0.1:8787?propresenter-native-token=random-session-token" {
+		t.Fatalf("nativeBootstrapURL() = %q", got)
+	}
+}
+
 func TestAccessURLForIPs(t *testing.T) {
 	lanURL, err := accessURLForIPs("0.0.0.0:8787", []net.IP{
 		net.ParseIP("127.0.0.1"),
@@ -144,7 +154,7 @@ func TestAccessURLForIPs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("accessURLForIPs() error = %v", err)
 	}
-	if lanURL != "http://10.0.0.9:8787" {
+	if lanURL != "http://192.168.0.42:8787" {
 		t.Fatalf("LAN URL = %q", lanURL)
 	}
 

@@ -8,7 +8,7 @@ import presentationActiveFixture from '../tests/fixtures/propresenter-runtime/pr
 import presentationDetailFixture from '../tests/fixtures/propresenter-runtime/presentation-detail.json';
 import presentationSlideIndexFixture from '../tests/fixtures/propresenter-runtime/presentation-slide-index.json';
 import statusSlideFixture from '../tests/fixtures/propresenter-runtime/status-slide.json';
-import { ProPresenterApiError, ProPresenterClient } from './propresenter-client';
+import { ProPresenterApiError, ProPresenterClient, connectionUrl } from './propresenter-client';
 import { acceptCanonicalSnapshot, activeGroupKey, activePlaylistPresentationContext, asPlaylistItemIndex, enrichPlaylistContext, flattenSlides, isActivePlaylistContext, isCurrentContext, libraryPresentationContext, normalizeCanonicalState, normalizeLibraries, normalizeLibraryItems, normalizePlaylistItems, normalizePlaylistTree, playlistItemContext, remoteDisplayMode } from './propresenter';
 import { resolveActiveCueIndex } from './propresenter-session';
 
@@ -31,9 +31,21 @@ describe('official OpenAPI adapter', () => {
   it('keeps command failures separate from connection failures', () => { const error = new ProPresenterApiError('404 command', '/v1/trigger/next', 404, 'http'); expect(error.kind).toBe('http'); expect(error.path).toContain('trigger'); });
   it('uses authoritative current cue for auto mode', () => { expect(remoteDisplayMode('auto', { uuid: null, text: 'Text', notes: '' })).toBe('text'); expect(remoteDisplayMode('auto', { uuid: null, text: '', notes: '' })).toBe('preview'); });
   it('branded playlist indices reject invalid values', () => { expect(asPlaylistItemIndex(-1)).toBeNull(); expect(asPlaylistItemIndex(3)).toBe(3); });
+  it('normalizes connection hosts without producing malformed URLs', () => {
+    expect(connectionUrl({ host: ' 172.30.1.51 ', port: 1025 })).toBe('http://172.30.1.51:1025');
+    expect(connectionUrl({ host: 'https://propresenter.local/', port: 1025 })).toBe('http://propresenter.local:1025');
+    expect(connectionUrl({ host: 'fe80::1', port: 1025 })).toBe('http://[fe80::1]:1025');
+  });
+  it('can address library commands by the non-deprecated library name', async () => {
+    let requested = '';
+    const client = new ProPresenterClient('', async (input) => { requested = new URL(String(input), 'http://localhost').pathname; return new Response(null, { status: 204 }); });
+    await client.triggerLibraryCue('기본', 'presentation-a', 2);
+    expect(requested).toBe('/v1/library/%EA%B8%B0%EB%B3%B8/presentation-a/2/trigger');
+  });
   it('never lets an older completed poll replace a newer canonical snapshot', () => { const newer = normalizeCanonicalState({ revision: 2, position, activePlaylist: active, status }); const older = normalizeCanonicalState({ revision: 1, position: { presentation_index: { presentation_id: id('old'), index: 0 } }, activePlaylist: active, status }); expect(acceptCanonicalSnapshot(newer, older)).toBe(newer); });
   it('keeps inactive playlist cues actionable without treating them as live', () => { const state = enrichPlaylistContext(normalizeCanonicalState({ revision: 1, position, activePlaylist: active, status }), { id: id('playlist-a'), items: [item('item-a', 'Full')] } as never); const inactive = playlistItemContext({ id: 'playlist-a', name: 'Playlist A' }, normalizePlaylistItems({ id: id('playlist-a'), items: [item('item-b', 'Chorus Only')] } as never)[0])!; expect(inactive.cacheKey).toContain('Chorus Only'); expect(isCurrentContext(state, inactive)).toBe(false); expect(isActivePlaylistContext(state, inactive)).toBe(false); });
-  it('recognizes a library presentation as current only without an active playlist identity', () => { const library = libraryPresentationContext('library-a', { id: 'presentation-a', name: 'Presentation A' }); const direct = normalizeCanonicalState({ revision: 1, position, activePlaylist: { presentation: { playlist: null, item: null }, announcements: { playlist: null, item: null } }, status }); expect(isCurrentContext(direct, library)).toBe(true); expect(isCurrentContext(normalizeCanonicalState({ revision: 2, position, activePlaylist: active, status }), library)).toBe(false); });
+  it('does not treat an arrangement-named context as current while the active arrangement is unknown', () => { const state = normalizeCanonicalState({ revision: 1, position, activePlaylist: active, status }); const named = playlistItemContext({ id: 'playlist-a', name: 'Playlist A' }, normalizePlaylistItems({ id: id('playlist-a'), items: [item('item-a', 'Full')] } as never)[0])!; expect(named.arrangementName).toBe('Full'); expect(isCurrentContext(state, named)).toBe(false); expect(isActivePlaylistContext(state, named)).toBe(false); });
+  it('recognizes a library presentation as current only without an active playlist identity', () => { const library = libraryPresentationContext('library-a', { id: 'presentation-a', name: 'Presentation A' }, '기본'); const direct = normalizeCanonicalState({ revision: 1, position, activePlaylist: { presentation: { playlist: null, item: null }, announcements: { playlist: null, item: null } }, status }); expect(library.libraryName).toBe('기본'); expect(isCurrentContext(direct, library)).toBe(true); expect(isCurrentContext(normalizeCanonicalState({ revision: 2, position, activePlaylist: active, status }), library)).toBe(false); });
   it('keeps a playlist presentation visible while its detail is still loading', () => { const state = normalizeCanonicalState({ revision: 1, position, activePlaylist: active, status }); expect(activePlaylistPresentationContext(state)).toMatchObject({ source: 'playlist', playlistId: 'playlist-a', playlistItemId: 'item-a', presentationId: 'presentation-a' }); });
   it('does not invent a presentation context for a non-presentation playlist item', () => { const mediaState = normalizeCanonicalState({ revision: 1, position: { presentation_index: null }, activePlaylist: { presentation: { playlist: id('playlist-a'), item: id('media-a', 'Media', 1) }, announcements: { playlist: null, item: null } }, status }); expect(activePlaylistPresentationContext(mediaState)).toBeNull(); });
   it('drops playlist detail context when its presentation does not match the position pair', () => { const mismatched = enrichPlaylistContext(normalizeCanonicalState({ revision: 1, position: { presentation_index: { presentation_id: id('presentation-b'), index: 0 } }, activePlaylist: active, status }), { id: id('playlist-a'), items: [item('item-a', 'Full')] } as never); expect(mismatched.playlistItem).toBeNull(); expect(mismatched.arrangementName).toBeNull(); });
@@ -75,6 +87,7 @@ describe('official OpenAPI adapter', () => {
     expect(resolveActiveCueIndex({ arrangementName: 'Full' } as never, source[0], activeArrangement)).toEqual({ status: 'ambiguous' });
   });
   it('retains explicit layer state so a cleared slide layer is not rendered as an audience slide', () => { const state = normalizeCanonicalState({ revision: 1, position, activePlaylist: active, status, layers: { video_input: true, media: true, slide: false, announcements: false, props: false, messages: false, audio: false } }); expect(state.outputLayers).toMatchObject({ slide: false, media: true, videoInput: true }); });
+  it('preserves runtime slide enabled state without changing wire cue indexes', () => { const slides = flattenSlides({ groups: [{ name: 'Verse', color: {}, slides: [{ enabled: false, text: 'Disabled', notes: '', label: '', color: {} }] }], has_timeline: false, destination: 'presentation' }, 'presentation'); expect(slides[0]).toMatchObject({ cueIndex: 0, enabled: false }); });
   it('decodes the observed runtime status/layers payload', async () => { const runtimeLayers = { video_input: true, media: true, slide: true, announcements: false, props: true, messages: false, audio: false }; await expect(jsonClient(runtimeLayers).layerStatus()).resolves.toEqual(runtimeLayers); });
 });
 
@@ -166,5 +179,12 @@ describe('runtime compatibility adapter', () => {
   it('fails with a decode diagnostic for an unknown wrapper', async () => {
     await expect(jsonClient({ data: { unknown: [] } }).libraries()).rejects.toMatchObject({ kind: 'decode', path: '/v1/libraries?chunked=false' });
     await expect(jsonClient({ data: { unknown: [] } }).libraries()).rejects.toThrow(/root shape: object.*detected wrapper key: data/);
+  });
+  it('accepts additive wire fields while preserving strict known-field validation', async () => {
+    await expect(jsonClient({ presentation_index: position.presentation_index, server_revision: 12 }).presentationPosition()).resolves.toMatchObject({ presentation_index: position.presentation_index });
+    await expect(jsonClient({ ...active, transition: 'settling' }).activePlaylist()).resolves.toMatchObject({ presentation: active.presentation });
+    await expect(jsonClient({ ...status, output_generation: 4 }).slideStatus()).resolves.toMatchObject({ current: status.current });
+    await expect(jsonClient({ presentation: { groups: [], destination: 'presentation' }, transition: 'settling' }).activePresentation()).resolves.toHaveProperty('presentation.groups');
+    await expect(jsonClient({ presentation_index: { index: 'not-a-number', presentation_id: id('bad') } }).presentationPosition()).rejects.toMatchObject({ kind: 'decode' });
   });
 });

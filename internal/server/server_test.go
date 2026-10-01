@@ -164,6 +164,66 @@ func TestNewHandlerRejectsDisallowedMethods(t *testing.T) {
 	}
 }
 
+func TestNewHandlerWithTokenProtectsAPIAndDoesNotForwardToken(t *testing.T) {
+	var forwardedCookie string
+	transport := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		forwardedCookie = request.Header.Get("Cookie")
+		if request.URL.Path == "/" {
+			return response(request, http.StatusOK, http.Header{"Content-Type": {"text/html"}}, "<html></html>"), nil
+		}
+		return response(request, http.StatusNoContent, nil, ""), nil
+	})
+	handler := NewHandlerWithToken("http://worker.local", "http://127.0.0.1:1025", &http.Client{Transport: transport}, "random-session-token")
+
+	unauthorized := httptest.NewRecorder()
+	handler.ServeHTTP(unauthorized, httptest.NewRequest(http.MethodGet, "http://proxy.local/v1/trigger/next", nil))
+	if unauthorized.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthorized status = %d, want %d", unauthorized.Code, http.StatusUnauthorized)
+	}
+	wrongToken := httptest.NewRecorder()
+	wrongRequest := httptest.NewRequest(http.MethodGet, "http://proxy.local/v1/trigger/next", nil)
+	wrongRequest.AddCookie(&http.Cookie{Name: nativeTokenCookieName, Value: "wrong-token"})
+	handler.ServeHTTP(wrongToken, wrongRequest)
+	if wrongToken.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong-token status = %d, want %d", wrongToken.Code, http.StatusUnauthorized)
+	}
+
+	bootstrap := httptest.NewRecorder()
+	withoutBootstrap := httptest.NewRecorder()
+	handler.ServeHTTP(withoutBootstrap, httptest.NewRequest(http.MethodGet, "http://proxy.local/", nil))
+	if withoutBootstrap.Code != http.StatusUnauthorized {
+		t.Fatalf("unpaired bootstrap status = %d, want %d", withoutBootstrap.Code, http.StatusUnauthorized)
+	}
+	handler.ServeHTTP(bootstrap, httptest.NewRequest(http.MethodGet, "http://proxy.local/?propresenter-native-token=random-session-token", nil))
+	if bootstrap.Code != http.StatusFound {
+		t.Fatalf("bootstrap status = %d, want %d", bootstrap.Code, http.StatusFound)
+	}
+	if bootstrap.Header().Get("Location") != "/" {
+		t.Fatalf("bootstrap location = %q, want clean root", bootstrap.Header().Get("Location"))
+	}
+	if len(bootstrap.Header().Values("Set-Cookie")) != 2 {
+		t.Fatalf("bootstrap cookies = %#v, want native marker and token", bootstrap.Header().Values("Set-Cookie"))
+	}
+	cleanPage := httptest.NewRecorder()
+	cleanRequest := httptest.NewRequest(http.MethodGet, "http://proxy.local/", nil)
+	cleanRequest.AddCookie(&http.Cookie{Name: nativeTokenCookieName, Value: "random-session-token"})
+	handler.ServeHTTP(cleanPage, cleanRequest)
+	if cleanPage.Code != http.StatusOK || cleanPage.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("authorized clean page = %d, cache-control %q", cleanPage.Code, cleanPage.Header().Get("Cache-Control"))
+	}
+
+	authorized := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "http://proxy.local/v1/trigger/next", nil)
+	request.AddCookie(&http.Cookie{Name: nativeTokenCookieName, Value: "random-session-token"})
+	handler.ServeHTTP(authorized, request)
+	if authorized.Code != http.StatusNoContent {
+		t.Fatalf("authorized status = %d, want %d", authorized.Code, http.StatusNoContent)
+	}
+	if strings.Contains(forwardedCookie, nativeTokenCookieName) {
+		t.Fatalf("native token was forwarded upstream: %q", forwardedCookie)
+	}
+}
+
 func TestNewHandlerReturnsBadGatewayForUpstreamError(t *testing.T) {
 	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return nil, errors.New("connection refused")
@@ -175,7 +235,7 @@ func TestNewHandlerReturnsBadGatewayForUpstreamError(t *testing.T) {
 	if recorder.Code != http.StatusBadGateway {
 		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusBadGateway)
 	}
-	if !strings.Contains(recorder.Body.String(), "upstream error") {
+	if !strings.Contains(recorder.Body.String(), "upstream unavailable") {
 		t.Fatalf("error body = %q", recorder.Body.String())
 	}
 }

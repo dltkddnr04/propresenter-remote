@@ -50,6 +50,8 @@ npm run dev
 npm run typecheck
 npm test
 npm run build
+npm run verify
+npm run verify:go
 ```
 
 ### OpenAPI 계약 갱신
@@ -86,7 +88,7 @@ open -a ".build/ProPresenter Remote.app"
   -worker-url https://remote.example.workers.dev
 ```
 
-기본적으로 서버는 `0.0.0.0:8787`에서 수신하고 브라우저에서 `http://127.0.0.1:8787`을 엽니다. 같은 네트워크의 다른 기기에서는 `http://PC주소:8787`로 접속합니다. Worker HTML 응답에 표시되는 쿠키를 통해 프론트엔드가 자동으로 로컬 프록시 모드를 선택하므로, 저장된 연결 설정이 없는 브라우저도 현재 접속한 Mac의 주소와 포트 `1025`를 기본 연결 정보로 표시합니다. 실제 API 전달은 Go가 `127.0.0.1:1025`로 수행합니다.
+기본적으로 서버는 `0.0.0.0:8787`에서 수신하고 실행 시 랜덤 bootstrap token이 붙은 `http://127.0.0.1:8787`을 엽니다. 같은 네트워크의 다른 기기는 메뉴에 표시되는 token 포함 URL/QR로 접속해야 합니다. 최초 bootstrap 뒤에는 token이 제거된 URL과 HttpOnly 세션 쿠키를 사용합니다. Worker HTML 응답의 쿠키로 프론트엔드가 자동으로 로컬 프록시 모드를 선택합니다. native 모드의 연결 대상은 Go 프로세스의 `-propresenter-url`이 결정하므로 웹 UI에서는 수정할 수 없습니다. token 없는 LAN `/v1` 또는 정적 asset 요청은 거부됩니다.
 
 ### macOS 앱 패키징
 
@@ -119,14 +121,14 @@ xattr -dr com.apple.quarantine "/path/to/ProPresenter Remote.app"
 
 Worker URL 우선순위는 `-worker-url` > `PROPPRESENTER_WORKER_URL` > 메뉴에서 저장한 URL > 기본 URL입니다. 메뉴에서 바꾼 URL은 실행 중인 서버에는 적용되지 않으므로, 저장 후 메뉴의 `종료`를 누르고 앱을 다시 열면 됩니다.
 
-QR 접속은 PC와 휴대폰이 같은 네트워크에 있고 macOS 방화벽에서 `8787` 인바운드 연결이 허용될 때 동작합니다. ProPresenter의 로컬 API 포트 `1025`는 외부에 직접 노출하지 않는 구성을 권장합니다. 이 Go 서버에는 인증 시스템이 없으므로 신뢰할 수 있는 LAN/VPN에서만 사용하고, Worker 및 네트워크 방화벽·접근 제어 정책을 별도로 구성하세요.
+QR 접속은 PC와 휴대폰이 같은 네트워크에 있고 macOS 방화벽에서 `8787` 인바운드 연결이 허용될 때 동작합니다. ProPresenter의 로컬 API 포트 `1025`는 외부에 직접 노출하지 않는 구성을 권장합니다. native proxy에는 실행별 랜덤 세션 토큰이 필요하지만, 여전히 신뢰할 수 있는 LAN/VPN과 방화벽 정책 안에서 사용하세요.
 
 ## 배포
 
 이 저장소는 GitHub 푸시를 Cloudflare Workers 자동 빌드와 연결해 사용하는 것을 전제로 합니다. Cloudflare 대시보드의 빌드 설정은 다음과 같이 지정합니다.
 
 ```text
-Build command: npm run build
+Build command: npm run verify
 Deploy command: npx wrangler deploy
 ```
 
@@ -137,7 +139,7 @@ npx wrangler login
 npm run deploy
 ```
 
-`npm run deploy`가 먼저 Vite 빌드를 실행한 뒤 `dist/`를 Cloudflare Workers 정적 자산으로 배포합니다.
+`npm run deploy`는 OpenAPI 검사, 타입체크, 테스트, production build와 Go 검증을 모두 통과한 뒤 `dist/`를 Cloudflare Workers 정적 자산으로 배포합니다.
 
 ## ProPresenter API
 
@@ -165,4 +167,4 @@ macOS 로컬 프록시 모드에서는 브라우저가 동일 출처의 `/v1`로
 
 앱은 실행 시 브라우저의 Local Network Access 지원 여부를 자동으로 확인하며, 지원되지 않는 환경에서는 별도의 호환성 안내 화면을 표시합니다.
 
-Cloudflare Worker 직접 연결 모드에서는 외부에 공개할 경우 접근 제어와 네트워크 보안을 별도로 구성해야 합니다. macOS 로컬 프록시 모드 역시 인증 시스템을 제공하지 않으므로 `8787` 포트를 신뢰할 수 있는 네트워크에만 열고, 필요한 경우 방화벽·VPN·Worker 접근 제어를 사용하세요. 브라우저와 ProPresenter 설정에 따라 직접 연결 모드에서는 CORS 또는 Local Network Access 권한 허용이 필요할 수 있습니다.
+Cloudflare Worker 직접 연결 모드에서는 외부에 공개할 경우 접근 제어와 네트워크 보안을 별도로 구성해야 합니다. macOS 로컬 프록시 모드는 세션 토큰으로 `/v1`을 보호하지만, `8787` 포트는 신뢰할 수 있는 네트워크에만 열고 필요한 경우 방화벽·VPN을 사용하세요. 브라우저와 ProPresenter 설정에 따라 직접 연결 모드에서는 CORS 또는 Local Network Access 권한 허용이 필요할 수 있습니다.
