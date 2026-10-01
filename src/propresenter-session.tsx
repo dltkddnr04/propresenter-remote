@@ -20,11 +20,12 @@ export type ActiveCueSnapshot = {
   arrangementFingerprint: string;
   canonicalRevision: number | null;
   fetchGeneration: number;
+  transitionGeneration: number;
   fetchedAt: number;
   /** True only after the payload has passed the active-context stability gate. */
   verified: boolean;
 };
-export type ActiveGroupTarget = { index: PresentationGroupIndex; groupKey: string; presentationId: string; playlistItemCacheKey: string | null; arrangementFingerprint: string; fetchedAt: number; verified?: boolean };
+export type ActiveGroupTarget = { index: PresentationGroupIndex; groupKey: string; presentationId: string; playlistItemCacheKey: string | null; arrangementFingerprint: string; transitionGeneration: number; fetchedAt: number; verified: boolean };
 export type PresentationCueData = { slides: Slide[]; snapshot: ActiveCueSnapshot | null };
 export type ProPresenterCommands = {
   pending: boolean; error: string | null; next: () => Promise<void>; previous: () => Promise<void>;
@@ -34,7 +35,7 @@ export type ProPresenterCommands = {
   triggerLibraryCue: (context: LibraryPresentationContext, cueIndex: number) => Promise<void>;
   triggerActiveGroup: (group: PresentationGroupIndex | ActiveGroupTarget) => Promise<void>; clearError: () => void;
 };
-export type ProPresenterSession = { base: string; client: ProPresenterClient; state: CanonicalState | null; connection: Connection; commands: ProPresenterCommands };
+export type ProPresenterSession = { base: string; client: ProPresenterClient; state: CanonicalState | null; connection: Connection; commands: ProPresenterCommands; arrangementGeneration: number; arrangementVerifier: ArrangementTransitionVerifier };
 const SessionContext = createContext<ProPresenterSession | null>(null);
 const sessionKey = (base: string) => ['propresenter-session', base] as const;
 const HEALTH_GRACE_MS = 5_000;
@@ -93,6 +94,160 @@ function sameCanonicalOutputIdentity(left: CanonicalState, right: CanonicalState
     && left.playlistItemId === right.playlistItemId
     && left.playlistItemIndex === right.playlistItemIndex
     && left.presentationId === right.presentationId;
+}
+
+function arrangementOutputKey(state: CanonicalState | null | undefined): string {
+  if (!state) return 'no-output';
+  return JSON.stringify([
+    state.playlistId,
+    state.playlistItemId,
+    state.playlistItemIndex === null ? null : Number(state.playlistItemIndex),
+    state.presentationId,
+    state.arrangementName,
+  ]);
+}
+
+function arrangementOutputBaseKey(state: CanonicalState | null | undefined): string {
+  if (!state) return 'no-output';
+  return JSON.stringify([
+    state.playlistId,
+    state.playlistItemId,
+    state.playlistItemIndex === null ? null : Number(state.playlistItemIndex),
+    state.presentationId,
+  ]);
+}
+
+type VerifiedArrangement = { outputKey: string; presentationId: string; fingerprint: string; generation: number };
+type ArrangementCandidate = { outputKey: string; presentationId: string; fingerprint: string; generation: number; count: number };
+export type ArrangementVerification = { verified: boolean; count: number; transitionGeneration: number };
+
+/**
+ * Shared by Controller, Remote, and the command layer. Stability alone can
+ * establish an initial snapshot, but after an observed output-context change
+ * with the same presentation UUID, the new arrangement must differ from the
+ * last verified arrangement and then remain stable. If both arrangements have
+ * the same fingerprint, the runtime gives us no evidence to distinguish them.
+ */
+export class ArrangementTransitionVerifier {
+  private outputKey: string | null = null;
+  private outputBaseKey: string | null = null;
+  private presentationId: string | null = null;
+  private generation = 0;
+  private lastVerified: VerifiedArrangement | null = null;
+  private candidate: ArrangementCandidate | null = null;
+  private blockedSameUuidBaseKey: string | null = null;
+  private explicitUuidTransitionBaseKey: string | null = null;
+  private explicitUuidTransitionGeneration: number | null = null;
+
+  get currentGeneration(): number { return this.generation; }
+
+  observe(state: CanonicalState | null): number {
+    // `null` means canonical identity is currently unavailable, not that a
+    // different output context was authoritatively observed. Preserve the last
+    // known identity/evidence until a concrete snapshot arrives.
+    if (!state) return this.generation;
+    const key = arrangementOutputKey(state);
+    const baseKey = arrangementOutputBaseKey(state);
+    const baseChanged = baseKey !== this.outputBaseKey;
+    if (baseChanged) {
+      if (this.presentationId && state?.presentationId === this.presentationId && this.lastVerified?.generation !== this.generation) {
+        // If the previous item never produced a verified snapshot, there is no
+        // trustworthy fingerprint to compare against. Stable reads of the new
+        // same-UUID item cannot manufacture that missing transition evidence.
+        this.blockedSameUuidBaseKey = baseKey;
+      } else {
+        this.blockedSameUuidBaseKey = null;
+      }
+      this.explicitUuidTransitionBaseKey = this.presentationId && state?.presentationId && state.presentationId !== this.presentationId
+        ? baseKey
+        : null;
+      this.outputBaseKey = baseKey;
+      // A null-output/media gap is itself a context change, not evidence that
+      // the previously active presentation identity never existed. Preserve
+      // the last concrete UUID so a later same-UUID item cannot be verified
+      // from stability alone after the gap.
+      if (state?.presentationId) this.presentationId = state.presentationId;
+    }
+    if (key !== this.outputKey) {
+      this.outputKey = key;
+      this.generation += 1;
+      this.candidate = null;
+    }
+    if (baseChanged) {
+      // UUID change only proves this target for the generation in which the
+      // playlist/output identity changed. Do not let that evidence leak into a
+      // later arrangement update on the same item.
+      this.explicitUuidTransitionGeneration = this.explicitUuidTransitionBaseKey === baseKey
+        ? this.generation
+        : null;
+    }
+    return this.generation;
+  }
+
+  verify(state: CanonicalState, responsePresentationId: string | null, fingerprint: string, expectedGeneration: number, allowed: boolean): ArrangementVerification {
+    const key = arrangementOutputKey(state);
+    const generation = this.generation;
+    const rejected = (count = 0): ArrangementVerification => ({ verified: false, count, transitionGeneration: generation });
+    if (!allowed || key !== this.outputKey || expectedGeneration !== generation || !state.presentationId || responsePresentationId !== state.presentationId) {
+      this.candidate = null;
+      return rejected();
+    }
+    if (this.blockedSameUuidBaseKey === arrangementOutputBaseKey(state)) {
+      this.candidate = null;
+      return rejected();
+    }
+
+    const baseKey = arrangementOutputBaseKey(state);
+    if (this.explicitUuidTransitionBaseKey === baseKey && this.explicitUuidTransitionGeneration === generation) {
+      this.lastVerified = { outputKey: key, presentationId: state.presentationId, fingerprint, generation };
+      this.candidate = null;
+      return { verified: true, count: 1, transitionGeneration: generation };
+    }
+
+    const previous = this.lastVerified;
+    const transitioned = previous !== null && previous.generation !== generation;
+    if (transitioned && previous.presentationId === state.presentationId && previous.fingerprint === fingerprint) {
+      // Same UUID plus the previous fingerprint is indistinguishable from a
+      // stale active-presentation response, no matter how often it repeats.
+      this.candidate = null;
+      return rejected();
+    }
+
+    if (transitioned && previous.presentationId !== state.presentationId) {
+      // An explicit UUID change is strong transition evidence; do not wait for
+      // a fingerprint change as well.
+      this.lastVerified = { outputKey: key, presentationId: state.presentationId, fingerprint, generation };
+      this.candidate = null;
+      return { verified: true, count: 1, transitionGeneration: generation };
+    }
+
+    const playlistScoped = state.playlistId !== null || state.playlistItemId !== null || state.playlistItemIndex !== null;
+    if (!playlistScoped && !transitioned) {
+      this.lastVerified = { outputKey: key, presentationId: state.presentationId, fingerprint, generation };
+      this.candidate = null;
+      return { verified: true, count: 1, transitionGeneration: generation };
+    }
+
+    const sameCandidate = this.candidate?.outputKey === key
+      && this.candidate.presentationId === state.presentationId
+      && this.candidate.fingerprint === fingerprint
+      && this.candidate.generation === generation;
+    const count = sameCandidate ? this.candidate!.count + 1 : 1;
+    this.candidate = { outputKey: key, presentationId: state.presentationId, fingerprint, generation, count };
+    const verified = count >= 2;
+    if (verified) this.lastVerified = { outputKey: key, presentationId: state.presentationId, fingerprint, generation };
+    return { verified, count, transitionGeneration: generation };
+  }
+
+  isVerified(state: CanonicalState, fingerprint: string, expectedGeneration: number): boolean {
+    const key = arrangementOutputKey(state);
+    return expectedGeneration === this.generation
+      && key === this.outputKey
+      && this.lastVerified?.outputKey === key
+      && this.lastVerified.generation === this.generation
+      && this.lastVerified.presentationId === state.presentationId
+      && this.lastVerified.fingerprint === fingerprint;
+  }
 }
 
 /**
@@ -282,6 +437,10 @@ export function ProPresenterSessionProvider({ settings, children }: { settings: 
   const connection = connectionHealth(root, state, lastSuccessfulPollAt.current, Date.now(), statusDiagnostic.current);
   const latestState = useRef<CanonicalState | null>(null);
   latestState.current = state;
+  const arrangementVerifierRef = useRef<{ base: string; verifier: ArrangementTransitionVerifier }>({ base, verifier: new ArrangementTransitionVerifier() });
+  if (arrangementVerifierRef.current.base !== base) arrangementVerifierRef.current = { base, verifier: new ArrangementTransitionVerifier() };
+  const arrangementVerifier = arrangementVerifierRef.current.verifier;
+  const arrangementGeneration = arrangementVerifier.observe(state);
   const commandTail = useRef<Promise<void>>(Promise.resolve()); const commandReconciliation = useRef<Promise<void> | null>(null); const reconciliationQueued = useRef(false); const queuedCommands = useRef(0); const [pending, setPending] = useState(false); const [commandError, setCommandError] = useState<string | null>(null);
   const commands = useMemo<ProPresenterCommands>(() => {
     const scheduleReconciliation = () => {
@@ -382,10 +541,18 @@ export function ProPresenterSessionProvider({ settings, children }: { settings: 
       if (signal.aborted || Date.now() >= commandDeadline) throw commandFailure('명령 처리 시간이 초과되어 실행을 중단했습니다.', '/v1/presentation/active/{index}/trigger');
       if (!context.presentationId) throw commandFailure('프레젠테이션이 아닌 재생목록 항목은 cue를 실행할 수 없습니다.', `/v1/playlist/${encodeURIComponent(context.playlistId)}/${context.playlistItemIndex}/trigger`);
       const cachedState = queryClient.getQueryData<CanonicalState>(sessionKey(base));
-      const alreadyActive = isActivePlaylistContext(latestState.current, context) || isCurrentContext(cachedState, context);
+      const currentCommandState = commandState(cachedState, latestState.current);
+      const alreadyActive = isActivePlaylistContext(currentCommandState, context) || isCurrentContext(currentCommandState, context);
       const needsActiveArrangementEvidence = alreadyActive && context.source === 'playlist' && context.arrangementName !== null;
       if (needsActiveArrangementEvidence && !target.sourceArrangementFingerprint) {
         throw commandFailure('현재 playlist arrangement의 최신 snapshot이 없어 cue를 안전하게 실행하지 않았습니다.', '/v1/presentation/active/{index}/trigger');
+      }
+      if (needsActiveArrangementEvidence && (!target.sourceArrangementFingerprint
+        || target.sourceArrangementGeneration === undefined
+        || target.sourceArrangementGeneration !== arrangementVerifier.currentGeneration
+        || !currentCommandState
+        || !arrangementVerifier.isVerified(currentCommandState, target.sourceArrangementFingerprint, target.sourceArrangementGeneration))) {
+        throw commandFailure('현재 playlist arrangement snapshot이 전환 검증을 통과하지 않아 cue를 실행하지 않았습니다.', '/v1/presentation/active/{index}/trigger');
       }
       let baseline: { fingerprint: string; presentationId: string | null } | null = null;
       if (!alreadyActive) {
@@ -590,7 +757,11 @@ export function ProPresenterSessionProvider({ settings, children }: { settings: 
         const path = `/v1/presentation/active/group/${typeof group === 'number' ? group : group.index}/trigger`;
         const current = await freshState(path, true, deadline, signal);
         const target = typeof group === 'number' ? null : group;
-        if (target && (target.verified !== true || current.presentationId !== target.presentationId || (current.playlistItem?.cacheKey ?? null) !== target.playlistItemCacheKey)) {
+        if (target && (target.verified !== true
+          || target.transitionGeneration !== arrangementVerifier.currentGeneration
+          || !arrangementVerifier.isVerified(current, target.arrangementFingerprint, target.transitionGeneration)
+          || current.presentationId !== target.presentationId
+          || (current.playlistItem?.cacheKey ?? null) !== target.playlistItemCacheKey)) {
           throw commandFailure('화면이 전환 중이어서 이전 presentation의 그룹을 실행하지 않았습니다.', path);
         }
         if (target) {
@@ -606,7 +777,7 @@ export function ProPresenterSessionProvider({ settings, children }: { settings: 
       }), clearError: () => setCommandError(null),
     };
   }, [base, client, commandError, pending, queryClient]);
-  const value = useMemo(() => ({ base, client, state, connection, commands }), [base, client, state, connection, commands]);
+  const value = useMemo(() => ({ base, client, state, connection, commands, arrangementGeneration, arrangementVerifier }), [base, client, state, connection, commands, arrangementGeneration, arrangementVerifier]);
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;
 }
 export function useProPresenterSession(): ProPresenterSession { const session = useContext(SessionContext); if (!session) throw new Error('ProPresenterSessionProvider가 필요합니다.'); return session; }
@@ -617,29 +788,23 @@ export function useLibraries() { const { base, client } = useProPresenterSession
 export function useLibraryItems(libraryId: string | null, libraryName: string | null = null, enabled = true) { const { base, client } = useProPresenterSession(); const requestId = libraryName || libraryId; return useQuery({ queryKey: ['propresenter-library-items', base, libraryId, requestId], queryFn: ({ signal }) => client.library(requestId!, signal).then(normalizeLibraryItems).catch((error) => libraryName && libraryId && error instanceof ProPresenterApiError && error.status === 404 ? client.library(libraryId, signal).then(normalizeLibraryItems) : Promise.reject(error)), enabled: enabled && Boolean(requestId), retry: 1, refetchInterval: enabled ? 5_000 : false }); }
 
 export function usePresentationCues(context: PresentationContext | null | undefined, options: { enabled?: boolean } = {}) {
-  const { base, client, state } = useProPresenterSession(); const activeArrangement = isCurrentContext(state, context); const cacheIdentity = activeArrangement ? context?.cacheKey : context?.presentationId;
-  const verification = useRef<{ key: string; fingerprint: string; count: number } | null>(null);
+  const { base, client, state, arrangementVerifier, arrangementGeneration } = useProPresenterSession(); const activeArrangement = isCurrentContext(state, context); const cacheIdentity = activeArrangement ? context?.cacheKey : context?.presentationId;
   // Generic presentation details are independent of the playlist item. Share
   // that cache across repeated UUIDs, while active arrangement data remains
   // playlist-item scoped and therefore cannot leak between arrangements.
   return useQuery<PresentationCueData>({
-    queryKey: ['propresenter-presentation-cues', base, cacheIdentity, activeArrangement ? 'active-arrangement' : 'presentation'],
+    queryKey: ['propresenter-presentation-cues', base, cacheIdentity, activeArrangement ? 'active-arrangement' : 'presentation', activeArrangement ? arrangementGeneration : 'generic'],
     queryFn: async ({ signal }) => {
       if (!activeArrangement) return { slides: flattenSlides(await client.presentation(context!.presentationId!, signal), 'presentation'), snapshot: null };
       const response = await client.activePresentation(signal);
       const slides = flattenSlides(response, 'active-arrangement');
       const fingerprint = arrangementFingerprint(slides);
-      const key = `${context?.cacheKey ?? ''}|${state?.playlistItem?.cacheKey ?? 'unscoped'}`;
-      const previous = verification.current;
-      const count = previous?.key === key && previous.fingerprint === fingerprint ? previous.count + 1 : 1;
-      verification.current = { key, fingerprint, count };
       const responsePresentationId = presentationIdOf(response);
-      const verified = Boolean(
-        responsePresentationId
-        && responsePresentationId === context?.presentationId
-        && isCurrentContext(state, context)
-        && (context?.source !== 'playlist' || (count >= 2 && state?.playlistItem?.cacheKey === context.cacheKey)),
-      );
+      const contextStillCurrent = Boolean(state && context && isCurrentContext(state, context)
+        && (context.source !== 'playlist' || state.playlistItem?.cacheKey === context.cacheKey));
+      const verification = state
+        ? arrangementVerifier.verify(state, responsePresentationId, fingerprint, arrangementGeneration, contextStillCurrent)
+        : { verified: false, count: 0, transitionGeneration: arrangementGeneration };
       return {
         slides,
         snapshot: {
@@ -652,9 +817,10 @@ export function usePresentationCues(context: PresentationContext | null | undefi
           playlistItemCacheKey: state?.playlistItem?.cacheKey ?? null,
           arrangementFingerprint: fingerprint,
           canonicalRevision: state?.revision ?? null,
-          fetchGeneration: count,
+          fetchGeneration: verification.count,
+          transitionGeneration: verification.transitionGeneration,
           fetchedAt: Date.now(),
-          verified,
+          verified: verification.verified,
         },
       };
     },
@@ -666,20 +832,20 @@ export function usePresentationCues(context: PresentationContext | null | undefi
   });
 }
 export function useActivePresentationCues() {
-  const { base, client, state } = useProPresenterSession(); const enabled = Boolean(state?.presentationId) && state?.outputLayers?.slide === true;
-  const verification = useRef<{ key: string; fingerprint: string; count: number } | null>(null);
+  const { base, client, state, arrangementVerifier, arrangementGeneration } = useProPresenterSession(); const enabled = Boolean(state?.presentationId) && state?.outputLayers?.slide === true;
   return useQuery<ActiveCueSnapshot>({
-    queryKey: ['propresenter-active-presentation-cues', base, state?.presentationId, state?.playlistItem?.cacheKey ?? 'unscoped'],
+    queryKey: ['propresenter-active-presentation-cues', base, state?.presentationId, state?.playlistItem?.cacheKey ?? 'unscoped', arrangementGeneration],
     queryFn: async ({ signal }) => {
       const response = await client.activePresentation(signal);
       const slides = flattenSlides(response, 'active-arrangement');
       const fingerprint = arrangementFingerprint(slides);
-      const key = `${state?.playlistItem?.cacheKey ?? 'unscoped'}|${state?.presentationId ?? ''}`;
-      const previous = verification.current;
-      const count = previous?.key === key && previous.fingerprint === fingerprint ? previous.count + 1 : 1;
-      verification.current = { key, fingerprint, count };
       const responsePresentationId = presentationIdOf(response);
-      const playlistStable = state?.playlistItem ? state.playlistItem.presentationId === responsePresentationId : state?.playlistId === null && state?.playlistItemId === null;
+      const playlistStable = state ? (state.playlistId === null && state.playlistItemId === null && state.playlistItemIndex === null
+        ? true
+        : state.playlistItem?.presentationId === state.presentationId && state.playlistItem.presentationId === responsePresentationId) : false;
+      const verification = state
+        ? arrangementVerifier.verify(state, responsePresentationId, fingerprint, arrangementGeneration, Boolean(state.outputLayers?.slide === true && playlistStable))
+        : { verified: false, count: 0, transitionGeneration: arrangementGeneration };
       return {
         slides,
         presentationId: responsePresentationId,
@@ -690,9 +856,10 @@ export function useActivePresentationCues() {
         playlistItemCacheKey: state?.playlistItem?.cacheKey ?? null,
         arrangementFingerprint: fingerprint,
         canonicalRevision: state?.revision ?? null,
-        fetchGeneration: count,
+        fetchGeneration: verification.count,
+        transitionGeneration: verification.transitionGeneration,
         fetchedAt: Date.now(),
-        verified: Boolean(responsePresentationId && responsePresentationId === state?.presentationId && playlistStable && (state?.playlistItem ? count >= 2 : true)),
+        verified: verification.verified,
       };
     },
     enabled,

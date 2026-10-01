@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProPresenterClient } from './propresenter-client';
-import { ProPresenterSessionProvider, activePlaylistThumbnailUrl, readSnapshot, useProPresenterSession, type ProPresenterSession } from './propresenter-session';
+import { ArrangementTransitionVerifier, ProPresenterSessionProvider, activePlaylistThumbnailUrl, readSnapshot, useActivePresentationCues, usePresentationCues, useProPresenterSession, type ProPresenterSession } from './propresenter-session';
 import { arrangementFingerprint, asArrangementCueIndex, asPlaylistItemIndex, flattenSlides } from './propresenter';
 
 const id = (uuid: string, name = uuid, index = 0) => ({ uuid, name, index });
@@ -12,8 +12,8 @@ const active = { presentation: { playlist: id('playlist-a'), item: id('item-a', 
 const emptyActive = { presentation: { playlist: null, item: null }, announcements: { playlist: null, item: null } };
 const layers = { video_input: false, media: false, slide: true, announcements: false, props: false, messages: false, audio: false };
 const response = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
-const cueTarget = (index: number, text: string, label: string, groupName = 'Group', groupOccurrence = 0, slideOffset = index, previousCueKey: string | null = null, nextCueKey: string | null = null, sourceArrangementFingerprint?: string) => ({
-  cueIndex: asArrangementCueIndex(index)!, text, notes: '', label, groupName, groupKey: `${groupOccurrence}:${groupName}`, cueUuid: null, groupOccurrence, slideOffset, previousCueKey, nextCueKey, ...(sourceArrangementFingerprint ? { sourceArrangementFingerprint } : {}),
+const cueTarget = (index: number, text: string, label: string, groupName = 'Group', groupOccurrence = 0, slideOffset = index, previousCueKey: string | null = null, nextCueKey: string | null = null, sourceArrangementFingerprint?: string, sourceArrangementGeneration?: number) => ({
+  cueIndex: asArrangementCueIndex(index)!, text, notes: '', label, groupName, groupKey: `${groupOccurrence}:${groupName}`, cueUuid: null, groupOccurrence, slideOffset, previousCueKey, nextCueKey, ...(sourceArrangementFingerprint ? { sourceArrangementFingerprint, sourceArrangementGeneration } : {}),
 });
 
 function snapshotClient(positions: unknown[]) {
@@ -28,6 +28,70 @@ function snapshotClient(positions: unknown[]) {
 }
 
 describe('canonical snapshot transitions', () => {
+  it('requires a changed stable arrangement after a same-UUID item transition', () => {
+    const makeState = (itemId: string, presentationId = 'presentation-x', arrangementName = 'Full') => ({
+      playlistId: 'playlist-a', playlistItemId: itemId, playlistItemIndex: asPlaylistItemIndex(itemId === 'item-a' ? 0 : 1),
+      presentationId, arrangementName,
+    } as unknown as import('./propresenter').CanonicalState);
+    const verifier = new ArrangementTransitionVerifier();
+    const a = makeState('item-a');
+    const aGeneration = verifier.observe(a);
+    expect(verifier.verify(a, 'presentation-x', 'full-fingerprint', aGeneration, true).verified).toBe(false);
+    expect(verifier.verify(a, 'presentation-x', 'full-fingerprint', aGeneration, true).verified).toBe(true);
+
+    verifier.observe(null);
+    const b = makeState('item-b', 'presentation-x', 'Chorus Only');
+    const bGeneration = verifier.observe(b);
+    for (let read = 0; read < 5; read += 1) {
+      expect(verifier.verify(b, 'presentation-x', 'full-fingerprint', bGeneration, true).verified).toBe(false);
+    }
+    expect(verifier.verify(b, 'presentation-x', 'chorus-fingerprint', bGeneration, true).verified).toBe(false);
+    expect(verifier.verify(b, 'presentation-x', 'chorus-fingerprint', bGeneration, true).verified).toBe(true);
+    expect(verifier.isVerified(b, 'chorus-fingerprint', bGeneration)).toBe(true);
+  });
+
+  it('does not verify a same-UUID item transition when the previous arrangement was never verified', () => {
+    const makeState = (itemId: string, arrangementName: string) => ({
+      playlistId: 'playlist-a', playlistItemId: itemId, playlistItemIndex: asPlaylistItemIndex(itemId === 'item-a' ? 0 : 1),
+      presentationId: 'presentation-x', arrangementName,
+    } as unknown as import('./propresenter').CanonicalState);
+    const verifier = new ArrangementTransitionVerifier();
+    const a = makeState('item-a', 'Full');
+    const aGeneration = verifier.observe(a);
+    expect(verifier.verify(a, 'presentation-x', 'full-fingerprint', aGeneration, true).verified).toBe(false);
+    expect(verifier.isVerified(a, 'full-fingerprint', aGeneration)).toBe(false);
+
+    // A null-output/media gap must not erase the previous UUID evidence.
+    verifier.observe(null);
+    const b = makeState('item-b', 'Chorus Only');
+    const bGeneration = verifier.observe(b);
+    for (let read = 0; read < 5; read += 1) {
+      expect(verifier.verify(b, 'presentation-x', 'chorus-fingerprint', bGeneration, true).verified).toBe(false);
+    }
+    expect(verifier.isVerified(b, 'chorus-fingerprint', bGeneration)).toBe(false);
+  });
+
+  it('fails safe for identical arrangements and accepts an explicitly changed presentation UUID immediately', () => {
+    const makeState = (itemId: string, presentationId: string) => ({
+      playlistId: 'playlist-a', playlistItemId: itemId, playlistItemIndex: asPlaylistItemIndex(itemId === 'item-a' ? 0 : 1),
+      presentationId, arrangementName: 'Arrangement',
+    } as unknown as import('./propresenter').CanonicalState);
+    const verifier = new ArrangementTransitionVerifier();
+    const a = makeState('item-a', 'presentation-x');
+    const genA = verifier.observe(a);
+    verifier.verify(a, 'presentation-x', 'identical-fingerprint', genA, true);
+    expect(verifier.verify(a, 'presentation-x', 'identical-fingerprint', genA, true).verified).toBe(true);
+    const sameUuidB = makeState('item-b', 'presentation-x');
+    const genSameUuid = verifier.observe(sameUuidB);
+    for (let read = 0; read < 5; read += 1) {
+      expect(verifier.verify(sameUuidB, 'presentation-x', 'identical-fingerprint', genSameUuid, true).verified).toBe(false);
+    }
+
+    const differentUuid = makeState('item-c', 'presentation-y');
+    const genDifferentUuid = verifier.observe(differentUuid);
+    expect(verifier.verify(differentUuid, 'presentation-y', 'same-payload-fingerprint', genDifferentUuid, true).verified).toBe(true);
+  });
+
   it('keeps status, layers, and playlist metadata when the position pair is stable', async () => {
     const position = { presentation_index: { presentation_id: id('presentation-a'), index: 1 } };
     const state = await readSnapshot(snapshotClient([position, position]), 1);
@@ -126,6 +190,8 @@ describe('shared command service', () => {
       presentationId: 'stale-presentation',
       playlistItemCacheKey: 'stale-item',
       arrangementFingerprint: 'stale-arrangement',
+      transitionGeneration: session!.arrangementGeneration,
+      verified: true,
       fetchedAt: Date.now(),
     })).rejects.toMatchObject({ kind: 'command' });
     await session!.commands.triggerActiveGroup(1 as never);
@@ -152,14 +218,17 @@ describe('shared command service', () => {
       throw new Error(`unexpected ${path}`);
     }));
     let session: ProPresenterSession | null = null;
-    function Probe() { session = useProPresenterSession(); return <span>{session.connection.status}</span>; }
+    let activeCues: ReturnType<typeof useActivePresentationCues> | null = null;
+    function Probe() { session = useProPresenterSession(); activeCues = useActivePresentationCues(); return <span>{session.connection.status}</span>; }
     container = document.createElement('div'); document.body.append(container);
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, refetchInterval: false } } });
     root = createRoot(container);
     await act(async () => root?.render(<QueryClientProvider client={queryClient}><ProPresenterSessionProvider settings={{ host: '172.30.1.51', port: 1025 }}><Probe /></ProPresenterSessionProvider></QueryClientProvider>));
     await vi.waitFor(() => expect(session?.state?.playlistItem?.cacheKey).toBe('playlist-b:item-b:2:presentation-b:Full'));
+    await act(async () => { await queryClient?.invalidateQueries({ queryKey: ['propresenter-active-presentation-cues'] }); });
+    await vi.waitFor(() => expect(activeCues?.data?.verified).toBe(true));
 
-    const target = { index: 0 as never, groupKey: '0:B group', presentationId: 'presentation-b', playlistItemCacheKey: 'playlist-b:item-b:2:presentation-b:Full', arrangementFingerprint: bFingerprint, fetchedAt: Date.now(), verified: true };
+    const target = { index: 0 as never, groupKey: '0:B group', presentationId: 'presentation-b', playlistItemCacheKey: 'playlist-b:item-b:2:presentation-b:Full', arrangementFingerprint: bFingerprint, transitionGeneration: activeCues!.data!.transitionGeneration, fetchedAt: Date.now(), verified: true };
     await expect(session!.commands.triggerActiveGroup(target)).resolves.toBeUndefined();
     expect(calls.filter((path) => path === '/v1/presentation/active/group/0/trigger')).toHaveLength(1);
 
@@ -370,15 +439,16 @@ describe('shared command service', () => {
       if (path === '/v1/status/layers') return Promise.resolve(response(layers));
       throw new Error(`unexpected ${path}`);
     }));
+    const inactiveContext = { source: 'playlist' as const, playlistId: 'playlist-a', playlistName: 'Playlist A', playlistItemId: 'item-b', playlistItemIndex: asPlaylistItemIndex(2)!, presentationId: 'presentation-b', arrangementName: 'Full', kind: 'presentation' as const, name: 'Presentation B', cacheKey: 'playlist-a:item-b:2:presentation-b:Full' };
     let session: ProPresenterSession | null = null;
-    function Probe() { session = useProPresenterSession(); return <span>{session.connection.status}</span>; }
+    let cues: ReturnType<typeof usePresentationCues> | null = null;
+    function Probe() { session = useProPresenterSession(); cues = usePresentationCues(inactiveContext); return <span>{session.connection.status}</span>; }
     container = document.createElement('div'); document.body.append(container);
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, refetchInterval: false } } });
     root = createRoot(container);
     await act(async () => root?.render(<QueryClientProvider client={queryClient}><ProPresenterSessionProvider settings={{ host: '172.30.1.51', port: 1025 }}><Probe /></ProPresenterSessionProvider></QueryClientProvider>));
     await vi.waitFor(() => expect(session?.connection.status).toBe('connected'));
 
-    const inactiveContext = { source: 'playlist' as const, playlistId: 'playlist-a', playlistName: 'Playlist A', playlistItemId: 'item-b', playlistItemIndex: asPlaylistItemIndex(2)!, presentationId: 'presentation-b', arrangementName: 'Full', kind: 'presentation' as const, name: 'Presentation B', cacheKey: 'playlist-a:item-b:2:presentation-b:Full' };
     await expect(session!.commands.triggerPlaylistCue(inactiveContext, cueTarget(1, 'B slide 2', '2'))).resolves.toBeUndefined();
     expect(calls).toContain('/v1/playlist/playlist-a/2/trigger');
     expect(calls).toContain('/v1/presentation/active/0/trigger');
@@ -386,17 +456,25 @@ describe('shared command service', () => {
     await vi.waitFor(() => expect(session?.commands.pending).toBe(false));
 
     await vi.waitFor(() => expect(session?.state?.playlistItemId).toBe('item-b'));
+    await act(async () => { await queryClient?.invalidateQueries({ queryKey: ['propresenter-presentation-cues'] }); });
+    await vi.waitFor(() => expect(cues?.data?.snapshot?.verified).toBe(true), { timeout: 4_000 });
+    const arrangementGeneration = cues!.data!.snapshot!.transitionGeneration;
+    expect(cues!.data!.snapshot!.arrangementFingerprint).toBe(bArrangementFingerprint);
+    expect(arrangementGeneration).toBe(session!.arrangementGeneration);
+    expect(session!.arrangementVerifier.isVerified(session!.state!, bArrangementFingerprint, arrangementGeneration)).toBe(true);
     const beforeActiveClick = calls.length;
     failCueOnce = true;
-    await expect(session!.commands.triggerPlaylistCue(inactiveContext, cueTarget(0, 'B slide 1', '1', 'Group', 0, 0, null, null, bArrangementFingerprint))).rejects.toMatchObject({ kind: 'http', path: '/v1/presentation/active/1/trigger' });
+    await expect(session!.commands.triggerPlaylistCue(inactiveContext, cueTarget(0, 'B slide 1', '1', 'Group', 0, 0, null, null, bArrangementFingerprint, arrangementGeneration))).rejects.toMatchObject({ kind: 'http', path: '/v1/presentation/active/1/trigger' });
     await vi.waitFor(() => expect(session?.commands.pending).toBe(false));
-    await expect(session!.commands.triggerPlaylistCue(inactiveContext, cueTarget(0, 'B slide 1', '1', 'Group', 0, 0, null, null, bArrangementFingerprint))).resolves.toBeUndefined();
+    expect(session!.arrangementGeneration).toBe(arrangementGeneration);
+    expect(session!.arrangementVerifier.isVerified(session!.state!, bArrangementFingerprint, arrangementGeneration)).toBe(true);
+    await expect(session!.commands.triggerPlaylistCue(inactiveContext, cueTarget(0, 'B slide 1', '1', 'Group', 0, 0, null, null, bArrangementFingerprint, arrangementGeneration))).resolves.toBeUndefined();
     expect(calls.slice(beforeActiveClick)).not.toContain('/v1/playlist/playlist-a/2/trigger');
     expect(calls).toContain('/v1/presentation/active/1/trigger');
     await vi.waitFor(() => expect(session?.commands.pending).toBe(false));
 
-    const rapidFirst = session!.commands.triggerPlaylistCue(inactiveContext, cueTarget(1, 'B slide 2', '2', 'Group', 0, 1, null, null, bArrangementFingerprint));
-    const rapidSecond = session!.commands.triggerPlaylistCue(inactiveContext, cueTarget(0, 'B slide 1', '1', 'Group', 0, 0, null, null, bArrangementFingerprint));
+    const rapidFirst = session!.commands.triggerPlaylistCue(inactiveContext, cueTarget(1, 'B slide 2', '2', 'Group', 0, 1, null, null, bArrangementFingerprint, arrangementGeneration));
+    const rapidSecond = session!.commands.triggerPlaylistCue(inactiveContext, cueTarget(0, 'B slide 1', '1', 'Group', 0, 0, null, null, bArrangementFingerprint, arrangementGeneration));
     await Promise.all([rapidFirst, rapidSecond]);
     expect(calls.filter((path) => path.startsWith('/v1/presentation/active/') && path.endsWith('/trigger')).slice(-2)).toEqual(['/v1/presentation/active/0/trigger', '/v1/presentation/active/1/trigger']);
 
@@ -543,7 +621,7 @@ describe('shared command service', () => {
     expect(activeArrangementReads).toBeGreaterThanOrEqual(4);
   }, 10_000);
 
-  it('does not trust a stale same-UUID arrangement when the canonical item is already active', async () => {
+  it('rejects an already-active same-UUID cue without a verified UI arrangement snapshot', async () => {
     const calls: string[] = [];
     let activeArrangementReads = 0;
     const full = [{ name: 'Chorus', color: null, slides: [{ enabled: true, color: null, text: 'Target', notes: '', label: 'target' }, { enabled: true, color: null, text: 'Full only', notes: '', label: 'full' }] }];
@@ -556,7 +634,7 @@ describe('shared command service', () => {
       const path = new URL(String(input)).pathname;
       calls.push(path);
       if (path === '/v1/presentation/active/0/trigger') throw new Error('same-UUID stale arrangement must not be triggered');
-      if (path === '/v1/presentation/active/1/trigger') return Promise.resolve(new Response(null, { status: 204 }));
+    if (path === '/v1/presentation/active/1/trigger') return Promise.resolve(new Response(null, { status: 204 }));
       if (path === '/v1/presentation/slide_index') return Promise.resolve(response({ presentation_index: { presentation_id: id('presentation-x'), index: 0 } }));
       if (path === '/v1/playlist/active') return Promise.resolve(response({ presentation: { playlist: id('playlist-a'), item: id('item-b', 'Chorus Only', 2) }, announcements: { playlist: null, item: null } }));
       if (path === '/v1/status/slide') return Promise.resolve(response({ current: null, next: null }));
@@ -580,10 +658,10 @@ describe('shared command service', () => {
     await vi.waitFor(() => expect(session?.connection.status).toBe('connected'));
 
     const context = { source: 'playlist' as const, playlistId: 'playlist-a', playlistName: 'Playlist A', playlistItemId: 'item-b', playlistItemIndex: asPlaylistItemIndex(2)!, presentationId: 'presentation-x', arrangementName: 'Chorus Only', kind: 'presentation' as const, name: 'Chorus Only', cacheKey: 'playlist-a:item-b:2:presentation-x:Chorus Only' };
-    await expect(session!.commands.triggerPlaylistCue(context, cueTarget(1, 'Target', 'target', 'Chorus', 0, 1, null, null, targetFingerprint))).resolves.toBeUndefined();
+    await expect(session!.commands.triggerPlaylistCue(context, cueTarget(1, 'Target', 'target', 'Chorus', 0, 1, null, null, targetFingerprint, session!.arrangementGeneration))).rejects.toMatchObject({ kind: 'command' });
     expect(calls).not.toContain('/v1/presentation/active/0/trigger');
-    expect(calls).toContain('/v1/presentation/active/1/trigger');
-    expect(activeArrangementReads).toBeGreaterThanOrEqual(4);
+    expect(calls).not.toContain('/v1/presentation/active/1/trigger');
+    expect(activeArrangementReads).toBe(0);
     await vi.waitFor(() => expect(session?.commands.pending).toBe(false));
   }, 10_000);
 

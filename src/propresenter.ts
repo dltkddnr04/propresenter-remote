@@ -68,6 +68,8 @@ export type Slide = {
 export type PresentationCueTarget = Pick<Slide, 'cueIndex' | 'text' | 'notes' | 'label' | 'groupName' | 'groupKey' | 'cueUuid' | 'groupOccurrence' | 'slideOffset' | 'previousCueKey' | 'nextCueKey'> & {
   /** Optional snapshot identity. Required when a playlist arrangement must be verified without a new item transition. */
   sourceArrangementFingerprint?: string;
+  /** Provider transition generation for the verified source arrangement. */
+  sourceArrangementGeneration?: number;
 };
 
 export function acceptCanonicalSnapshot(previous: CanonicalState | null, candidate: CanonicalState): CanonicalState {

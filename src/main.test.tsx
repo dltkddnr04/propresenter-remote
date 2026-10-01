@@ -400,7 +400,7 @@ describe('application bootstrap integration', () => {
         if (phase === 'B') {
           phaseBActiveReads += 1;
           calls.push(`active:${phaseBActiveReads}`);
-          return new Response(JSON.stringify(activeResponse(phaseBActiveReads === 1 ? 'Full' : 'Chorus Only')), { status: 200 });
+          return new Response(JSON.stringify(activeResponse(phaseBActiveReads <= 3 ? 'Full' : 'Chorus Only')), { status: 200 });
         }
         return new Response(JSON.stringify(activeResponse('Full')), { status: 200 });
       }
@@ -410,23 +410,37 @@ describe('application bootstrap integration', () => {
     await mountApp(async () => ({ state: 'granted' } as PermissionStatus), (pathname) => responder(pathname));
     await vi.waitFor(() => expect(container?.querySelectorAll('.presentation-block')).toHaveLength(2));
 
+    const blockA = '[data-context-key*="item-a:0:presentation-shared:Full"]';
+    await act(async () => { await queryClient?.invalidateQueries({ queryKey: ['propresenter-presentation-cues'] }); });
+    await vi.waitFor(() => expect(container?.querySelector<HTMLButtonElement>(`${blockA} .slide-card`)?.disabled).toBe(false), { timeout: 3_000 });
+
     phase = 'B';
     await act(async () => { await queryClient?.refetchQueries({ queryKey: ['propresenter-session', apiOrigin], type: 'active' }); });
     const blockB = '[data-context-key*="item-b:1:presentation-shared:Chorus Only"]';
-    await vi.waitFor(() => expect(container?.querySelector(`${blockB} .slide-card`)).not.toBeNull(), { timeout: 2_000 });
+    await vi.waitFor(() => expect(phaseBActiveReads).toBeGreaterThanOrEqual(1), { timeout: 2_000 });
     await vi.waitFor(() => expect(container?.querySelector<HTMLButtonElement>(`${blockB} .slide-card`)?.disabled).toBe(true), { timeout: 2_000 });
+    const refreshB = async (expectedReads: number) => {
+      const before = phaseBActiveReads;
+      await act(async () => { await queryClient?.invalidateQueries({ queryKey: ['propresenter-presentation-cues'] }); });
+      await vi.waitFor(() => expect(phaseBActiveReads).toBeGreaterThan(before), { timeout: 2_000 });
+      expect(phaseBActiveReads).toBeGreaterThanOrEqual(expectedReads);
+    };
+    await refreshB(2);
+    await refreshB(3);
+    expect(container?.querySelector<HTMLButtonElement>(`${blockB} .slide-card`)?.disabled).toBe(true);
     const staleTriggerCount = calls.filter((path) => path === '/v1/presentation/active/1/trigger').length;
     await act(async () => container?.querySelector<HTMLButtonElement>(`${blockB} .slide-card[data-slide-index="1"]`)?.click());
     expect(calls.filter((path) => path === '/v1/presentation/active/1/trigger').length).toBe(staleTriggerCount);
 
-    await act(async () => { await queryClient?.invalidateQueries({ queryKey: ['propresenter-presentation-cues'] }); });
-    await act(async () => { await queryClient?.invalidateQueries({ queryKey: ['propresenter-presentation-cues'] }); });
+    await refreshB(4);
+    expect(container?.querySelector<HTMLButtonElement>(`${blockB} .slide-card`)?.disabled).toBe(true);
+    await refreshB(5);
     await vi.waitFor(() => expect(container?.querySelector<HTMLButtonElement>(`${blockB} .slide-card[data-slide-index="1"]`)?.disabled).toBe(false), { timeout: 4_000 });
     await act(async () => container?.querySelector<HTMLButtonElement>(`${blockB} .slide-card[data-slide-index="1"]`)?.click());
     await vi.waitFor(() => expect(calls.filter((path) => path === '/v1/presentation/active/1/trigger')).toHaveLength(1), { timeout: 4_000 });
   });
 
-  it('enables Remote group commands only after a verified active snapshot', async () => {
+  it('triggers a Remote group from a verified active snapshot', async () => {
     const playlist = { uuid: 'playlist-b', name: 'Playlist B', index: 0 };
     const item = { uuid: 'item-b', name: 'Presentation B', index: 0 };
     const active = { presentation: { id: { uuid: 'presentation-b', name: 'B', index: 0 }, groups: [{ name: 'B group', color: null, slides: [{ text: 'B one', notes: '', label: '1' }] }] } };
@@ -449,12 +463,76 @@ describe('application bootstrap integration', () => {
       await act(async () => appRoot?.render(<QueryClientProvider client={queryClient!}><App /></QueryClientProvider>));
       await vi.waitFor(() => expect(container?.querySelector('.remote-group-strip button')).not.toBeNull(), { timeout: 2_000 });
       const group = () => container?.querySelector<HTMLButtonElement>('.remote-group-strip button');
-      await vi.waitFor(() => expect(group()?.disabled).toBe(true), { timeout: 2_000 });
       await act(async () => { await queryClient?.invalidateQueries({ queryKey: ['propresenter-active-presentation-cues'] }); });
       await act(async () => { await queryClient?.invalidateQueries({ queryKey: ['propresenter-active-presentation-cues'] }); });
       await vi.waitFor(() => expect(group()?.disabled).toBe(false), { timeout: 4_000 });
       await act(async () => group()?.click());
       await vi.waitFor(() => expect(calls.filter((path) => path === '/v1/presentation/active/group/0/trigger')).toHaveLength(1), { timeout: 4_000 });
+    } finally {
+      window.history.replaceState({}, '', originalPathname);
+    }
+  });
+
+  it('keeps Remote groups disabled through repeated stale same-UUID arrangements', async () => {
+    const playlist = { uuid: 'playlist-p', name: 'Playlist P', index: 0 };
+    const itemA = { uuid: 'item-a', name: 'Full', index: 0 };
+    const itemB = { uuid: 'item-b', name: 'Chorus Only', index: 1 };
+    let phase: 'A' | 'B' = 'A';
+    let bActiveReads = 0;
+    const calls: string[] = [];
+    const slides = (label: string) => [{ text: `${label} one`, notes: '', label: '1' }, { text: `${label} two`, notes: '', label: '2' }];
+    const activeResponse = (label: string) => ({ presentation: { id: { uuid: 'presentation-shared', name: 'Shared', index: 0 }, groups: [{ name: `${label} group`, color: null, slides: slides(label) }] } });
+    const responder = (pathname: string) => {
+      calls.push(pathname);
+      if (pathname === '/v1/presentation/slide_index') return new Response(JSON.stringify({ presentation_index: { index: 0, presentation_id: { uuid: 'presentation-shared', name: 'Shared', index: 0 } } }), { status: 200 });
+      if (pathname === '/v1/playlist/active') return new Response(JSON.stringify({ presentation: { playlist, item: phase === 'A' ? itemA : itemB }, announcements: { playlist: null, item: null } }), { status: 200 });
+      if (pathname === '/v1/playlists') return new Response(JSON.stringify([{ id: playlist, type: 'playlist' }]), { status: 200 });
+      if (pathname === '/v1/libraries') return new Response('[]', { status: 200 });
+      if (pathname === '/v1/playlist/playlist-p') return new Response(JSON.stringify({ id: playlist, items: [
+        { id: itemA, type: 'presentation', presentation_info: { presentation_uuid: 'presentation-shared', arrangement_name: 'Full' }, is_hidden: false, is_pco: false },
+        { id: itemB, type: 'presentation', presentation_info: { presentation_uuid: 'presentation-shared', arrangement_name: 'Chorus Only' }, is_hidden: false, is_pco: false },
+      ] }), { status: 200 });
+      if (pathname === '/v1/presentation/active') {
+        if (phase === 'A') return new Response(JSON.stringify(activeResponse('Full')), { status: 200 });
+        bActiveReads += 1;
+        return new Response(JSON.stringify(activeResponse(bActiveReads <= 3 ? 'Full' : 'Chorus Only')), { status: 200 });
+      }
+      if (pathname === '/v1/presentation/active/group/0/trigger') return new Response(null, { status: 204 });
+      return responseFor(pathname);
+    };
+    await mountApp(async () => ({ state: 'granted' } as PermissionStatus), responder);
+    const originalPathname = window.location.pathname;
+    window.history.pushState({}, '', '/remote');
+    try {
+      await act(async () => appRoot?.render(<QueryClientProvider client={queryClient!}><App /></QueryClientProvider>));
+      await vi.waitFor(() => expect(container?.querySelector('.remote-group-strip button')?.textContent).toBe('Full group'));
+      const group = () => container?.querySelector<HTMLButtonElement>('.remote-group-strip button');
+      await act(async () => { await queryClient?.invalidateQueries({ queryKey: ['propresenter-active-presentation-cues'] }); });
+      await vi.waitFor(() => expect(group()?.disabled).toBe(false), { timeout: 3_000 });
+
+      phase = 'B';
+      await act(async () => { await queryClient?.refetchQueries({ queryKey: ['propresenter-session', apiOrigin], type: 'active' }); });
+      await vi.waitFor(() => expect(bActiveReads).toBeGreaterThanOrEqual(1), { timeout: 2_000 });
+      const refreshB = async () => {
+        const before = bActiveReads;
+        await act(async () => { await queryClient?.invalidateQueries({ queryKey: ['propresenter-active-presentation-cues'] }); });
+        await vi.waitFor(() => expect(bActiveReads).toBeGreaterThan(before), { timeout: 2_000 });
+      };
+      await refreshB();
+      await refreshB();
+      expect(bActiveReads).toBeGreaterThanOrEqual(3);
+      expect(group()?.disabled).toBe(true);
+      expect(group()?.textContent).toBe('Full group');
+      await act(async () => group()?.click());
+      expect(calls.filter((path) => path === '/v1/presentation/active/group/0/trigger')).toHaveLength(0);
+
+      await refreshB();
+      expect(group()?.disabled).toBe(true);
+      await refreshB();
+      await vi.waitFor(() => expect(group()?.textContent).toBe('Chorus Only group'), { timeout: 3_000 });
+      await vi.waitFor(() => expect(group()?.disabled).toBe(false), { timeout: 3_000 });
+      await act(async () => group()?.click());
+      await vi.waitFor(() => expect(calls.filter((path) => path === '/v1/presentation/active/group/0/trigger')).toHaveLength(1), { timeout: 3_000 });
     } finally {
       window.history.replaceState({}, '', originalPathname);
     }
