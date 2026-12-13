@@ -68,6 +68,7 @@ jobs:
           mkdir -p .build/release
           ditto -c -k --sequesterRsrc --keepParent '.build/ProPresenter Remote.app' .build/release/ProPresenter-Remote-macOS-universal.zip
           (cd .build/release && shasum -a 256 ProPresenter-Remote-macOS-universal.zip > SHA256SUMS)
+          PP_BACKEND_TEST_ARCHIVE="$PWD/.build/release/ProPresenter-Remote-macOS-universal.zip" PP_BACKEND_TEST_VERSION="$(node -p "require('./package.json').version")" go test ./cmd/propresenter-remote -run TestPackagedArchiveStaging -count=1
       - uses: actions/upload-artifact@v4
         with:
           name: macos-${{ github.sha }}
