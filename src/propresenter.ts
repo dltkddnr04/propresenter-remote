@@ -140,7 +140,7 @@ export function isCurrentContext(state: CanonicalState | null | undefined, conte
   if (context.source === 'active') return state.presentationId === context.presentationId;
   if (context.source !== 'playlist') return state.playlistId === null && state.playlistItemId === null && state.presentationId === context.presentationId;
   return state.playlistId === context.playlistId && state.playlistItemId === context.playlistItemId && state.playlistItemIndex === context.playlistItemIndex && state.presentationId === context.presentationId
-    && (context.arrangementName === null || context.arrangementName === state.arrangementName);
+    && context.arrangementName === state.arrangementName;
 }
 export function currentCueIndex(state: CanonicalState | null | undefined, context: PresentationContext | null | undefined): ArrangementCueIndex | null { return isCurrentContext(state, context) ? state!.slideIndex : null; }
 /** Playlist/item identity used before a playlist cue command may target the active arrangement. */

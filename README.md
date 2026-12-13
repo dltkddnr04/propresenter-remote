@@ -123,6 +123,10 @@ Worker URL 우선순위는 `-worker-url` > `PROPPRESENTER_WORKER_URL` > 메뉴�
 
 QR 접속은 PC와 휴대폰이 같은 네트워크에 있고 macOS 방화벽에서 `8787` 인바운드 연결이 허용될 때 동작합니다. ProPresenter의 로컬 API 포트 `1025`는 외부에 직접 노출하지 않는 구성을 권장합니다. native proxy에는 실행별 랜덤 세션 토큰이 필요하지만, 여전히 신뢰할 수 있는 LAN/VPN과 방화벽 정책 안에서 사용하세요.
 
+## 자동 검증 및 macOS 릴리스
+
+GitHub Actions의 Linux/macOS 검증 및 Universal 2 ZIP 산출물, 버전 태그 릴리스 절차는 [자동화 문서](docs/automation.md)를 참고하세요.
+
 ## 배포
 
 이 저장소는 GitHub 푸시를 Cloudflare Workers 자동 빌드와 연결해 사용하는 것을 전제로 합니다. Cloudflare 대시보드의 빌드 설정은 다음과 같이 지정합니다.

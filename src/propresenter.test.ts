@@ -63,6 +63,14 @@ describe('official OpenAPI adapter', () => {
     const context = { arrangementName: 'Full' } as never;
     expect(resolveActiveCueIndex(context, source[1], activeArrangement)).toEqual({ status: 'matched', cueIndex: activeArrangement[0].cueIndex });
   });
+  it('does not identify a reordered duplicate chorus by its old occurrence', () => {
+    const make = (groups: string[][]) => flattenSlides({ groups: groups.map((texts) => ({ name: 'Chorus', color: {}, slides: texts.map((text) => ({ enabled: true, text, notes: '', label: '', color: {} })) })), has_timeline: false, destination: 'presentation' }, 'presentation');
+    const source = make([['Same', 'A-next'], ['Same', 'B-next']]);
+    const active = make([['Same', 'B-next'], ['Same', 'A-next']]);
+    expect(resolveActiveCueIndex({ arrangementName: 'Full' } as never, source[2], active)).toEqual({ status: 'matched', cueIndex: active[0].cueIndex });
+    const ambiguous = make([['Same', 'B-next'], ['Same', 'B-next']]);
+    expect(resolveActiveCueIndex({ arrangementName: 'Full' } as never, source[2], ambiguous)).toEqual({ status: 'ambiguous' });
+  });
   it('keeps equal text in different groups tied to the selected group', () => {
     const make = (groups: Array<{ name: string; text: string }>) => flattenSlides({ groups: groups.map((group) => ({ name: group.name, color: {}, slides: [{ enabled: true, text: group.text, notes: '', label: '', color: {} }] })), has_timeline: false, destination: 'presentation' as const }, 'presentation');
     const source = make([{ name: 'Verse', text: 'Same' }, { name: 'Chorus', text: 'Same' }]);

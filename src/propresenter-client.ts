@@ -114,7 +114,7 @@ function normalizeRuntimePlaylistTree(value: unknown): PlaylistTreeResponse | nu
 const playlistItemTypes = new Set(['presentation', 'placeholder', 'header', 'media', 'audio', 'livevideo']);
 
 function isPlaylistItem(value: unknown): boolean {
-  if (!isObject(value) || !isIdentifier(value.id, true) || typeof value.type !== 'string' || !playlistItemTypes.has(value.type)) return false;
+  if (!isObject(value) || !isIdentifier(value.id, true) || !Number.isInteger(value.id.index) || value.id.index < 0 || typeof value.type !== 'string' || !playlistItemTypes.has(value.type)) return false;
   if (has(value, 'is_hidden') && typeof value.is_hidden !== 'boolean') return false;
   if (has(value, 'is_pco') && typeof value.is_pco !== 'boolean') return false;
   if (!has(value, 'presentation_info') || value.presentation_info === null) return true;
@@ -184,7 +184,7 @@ function isActivePlaylistResponse(value: unknown): value is PlaylistActiveRespon
 }
 
 function isPresentationIndex(value: unknown): boolean {
-  if (!isObject(value) || !has(value, 'presentation_id') || !isFiniteNumber(value.index)) return false;
+  if (!isObject(value) || !has(value, 'presentation_id') || !isFiniteNumber(value.index) || !Number.isInteger(value.index) || value.index < 0) return false;
   return isIdentifier(value.presentation_id);
 }
 
@@ -467,7 +467,7 @@ export function connectionUrl(settings: ConnectionSettings): string {
 export class ProPresenterClient {
   constructor(readonly base: string, private readonly fetcher: typeof fetch = fetch) {}
 
-  private async request(path: string, signal?: AbortSignal): Promise<Response> {
+  private async request<T>(path: string, signal: AbortSignal | undefined, consume: (response: Response) => Promise<T>): Promise<T> {
     const controller = new AbortController();
     let rejectRace: ((reason?: unknown) => void) | null = null;
     const abortError = () => {
@@ -486,7 +486,7 @@ export class ProPresenterClient {
       rejectRace?.(new ProPresenterApiError(`ProPresenter 요청 시간 초과: ${path}`, path, null, 'network'));
     }, REQUEST_TIMEOUT_MS);
     try {
-      if (signal?.aborted) abort();
+      if (signal?.aborted) { abort(); return await cancellation; }
       const fetchPromise = Promise.resolve().then(() => this.fetcher.call(globalThis, `${this.base}${path}`, {
         cache: 'no-store',
         headers: { Accept: 'application/json' },
@@ -498,7 +498,9 @@ export class ProPresenterClient {
       void fetchPromise.catch(() => undefined);
       const response = await Promise.race([fetchPromise, cancellation]);
       if (!response.ok) throw new ProPresenterApiError(`${response.status} ${path}`, path, response.status, 'http');
-      return response;
+      const consumed = Promise.resolve().then(() => consume(response));
+      void consumed.catch(() => undefined);
+      return await Promise.race([consumed, cancellation]);
     } catch (error) {
       if (error instanceof ProPresenterApiError) throw error;
       // React Query uses the propagated AbortError to discard a superseded
@@ -513,7 +515,7 @@ export class ProPresenterClient {
   }
 
   private async getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
-    const response = await this.request(path, signal);
+    return this.request(path, signal, async (response) => {
     let value: unknown;
     try { value = await response.json(); }
     catch (error) { if (signal?.aborted) throw error; throw new ProPresenterApiError(`ProPresenter 응답을 읽을 수 없습니다: ${path}`, path, response.status, 'decode'); }
@@ -530,6 +532,7 @@ export class ProPresenterClient {
         'decode',
       );
     }
+    });
   }
 
   private decoderFor(path: string): (value: unknown, path: string) => unknown {
@@ -547,7 +550,7 @@ export class ProPresenterClient {
   }
 
   private async command(path: string, signal?: AbortSignal): Promise<void> {
-    await this.request(path, signal);
+    await this.request(path, signal, async (response) => { if (response.body) void response.body.cancel().catch(() => undefined); });
   }
 
   presentationPosition(signal?: AbortSignal) { return this.getJson<PresentationPositionResponse>('/v1/presentation/slide_index?chunked=false', signal); }

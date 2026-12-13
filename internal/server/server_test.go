@@ -224,6 +224,33 @@ func TestNewHandlerWithTokenProtectsAPIAndDoesNotForwardToken(t *testing.T) {
 	}
 }
 
+func TestAuthenticatedBootstrapStripsQueryAndReferrer(t *testing.T) {
+	calls := 0
+	transport := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		calls++
+		if request.URL.Query().Has(nativeBootstrapParam) || request.Header.Get("Referer") != "" {
+			t.Fatal("bootstrap credential reached upstream")
+		}
+		return response(request, http.StatusNoContent, nil, ""), nil
+	})
+	handler := NewHandlerWithToken("http://worker.local", "http://propresenter.local", &http.Client{Transport: transport}, "test-token")
+	for _, path := range []string{"/?propresenter-native-token=test-token&keep=1", "/v1/status/slide?propresenter-native-token=test-token&keep=1"} {
+		req := httptest.NewRequest(http.MethodGet, "http://proxy.local"+path, nil)
+		req.AddCookie(&http.Cookie{Name: nativeTokenCookieName, Value: "test-token"})
+		req.Header.Set("Referer", "http://proxy.local/?propresenter-native-token=test-token")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if path[1] == '?' {
+			if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/?keep=1" || rec.Header().Get("Referrer-Policy") != "no-referrer" || rec.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("unexpected bootstrap response: %d %v", rec.Code, rec.Header())
+			}
+		} else if rec.Code != http.StatusNoContent {
+			t.Fatalf("unexpected API response: %d", rec.Code)
+		}
+	}
+	if calls != 1 { t.Fatalf("upstream calls = %d, want 1", calls) }
+}
+
 func TestNewHandlerWithTokenNeverForwardsSecretToEitherUpstream(t *testing.T) {
 	workerCookies := make(chan string, 1)
 	propresenterCookies := make(chan string, 1)

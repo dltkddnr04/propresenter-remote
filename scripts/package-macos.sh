@@ -50,6 +50,7 @@ if ! lipo -create "$ARM64_BINARY" "$AMD64_BINARY" -output "$APP_BINARY"; then
 fi
 
 lipo -info "$APP_BINARY"
+lipo -verify_arch arm64 x86_64 "$APP_BINARY"
 
 cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -77,6 +78,13 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+
+VERSION=${PP_BUILD_VERSION:-$(sed -n 's/^[[:space:]]*"version": "\([^"]*\)",*$/\1/p' "$ROOT_DIR/package.json" | head -n 1)}
+case "$VERSION" in
+  ''|*[!0-9.]*) echo "error: build version must be numeric dotted version" >&2; exit 1 ;;
+esac
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$CONTENTS_DIR/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$CONTENTS_DIR/Info.plist"
 
 if ! plutil -lint "$CONTENTS_DIR/Info.plist"; then
   echo "error: Info.plist validation failed." >&2

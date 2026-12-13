@@ -1,12 +1,19 @@
 name: CI
-
 on:
   push:
+    branches: ['**']
+    tags: ['v*']
   pull_request:
-
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -19,3 +26,63 @@ jobs:
       - run: npm ci
       - run: npm run verify
       - run: npm run verify:go
+      - name: Record source revision
+        run: printf '%s\n' "$GITHUB_SHA" > dist/build-revision.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test ./...
+      - run: go vet ./...
+      - name: Build Universal 2 application
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            export PP_BUILD_VERSION="$version"
+          fi
+          sh scripts/package-macos.sh
+          mkdir -p .build/release
+          ditto -c -k --sequesterRsrc --keepParent '.build/ProPresenter Remote.app' .build/release/ProPresenter-Remote-macOS-universal.zip
+          (cd .build/release && shasum -a 256 ProPresenter-Remote-macOS-universal.zip > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ github.sha }}
+          path: .build/release/
+          if-no-files-found: error
+          retention-days: 7
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [verify, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify tag belongs to main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-${{ github.sha }}
+          path: release
+      - name: Publish verified artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd release && sha256sum -c SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" release/* --verify-tag --generate-notes --notes "Universal 2 build; ad-hoc signed, not notarized. Source: $GITHUB_SHA"

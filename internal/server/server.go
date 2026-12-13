@@ -96,6 +96,12 @@ func newReverseProxy(target *url.URL, client *http.Client, isProPresenter bool, 
 			// The proxy has already authenticated the request in ServeHTTP.
 			removeCookie(request.Header, nativeTokenCookieName)
 			deleteHeaderCaseInsensitive(request.Header, nativeTokenHeader)
+			deleteHeaderCaseInsensitive(request.Header, "Referer")
+			query := request.URL.Query()
+			if query.Has(nativeBootstrapParam) {
+				query.Del(nativeBootstrapParam)
+				request.URL.RawQuery = query.Encode()
+			}
 
 			incomingPath := request.URL.EscapedPath()
 			if incomingPath == "" {
@@ -297,11 +303,11 @@ func (proxy *handler) ServeHTTP(responseWriter http.ResponseWriter, request *htt
 			http.Error(responseWriter, "native proxy session required", http.StatusUnauthorized)
 			return
 		}
-	} else if proxy.apiToken != "" && !hasNativeToken(request, proxy.apiToken) {
+	} else if proxy.apiToken != "" && (!hasNativeToken(request, proxy.apiToken) || request.URL.Query().Has(nativeBootstrapParam)) {
 		// Do not make the token discoverable by simply fetching the Worker HTML
 		// from another LAN device. The native app/QR URL carries the one-time
 		// bootstrap value; after the redirect the browser uses the HttpOnly cookie.
-		if request.URL.Query().Get(nativeBootstrapParam) != proxy.apiToken {
+		if !hasNativeToken(request, proxy.apiToken) && !secureTokenEqual(request.URL.Query().Get(nativeBootstrapParam), proxy.apiToken) {
 			responseWriter.Header().Set("WWW-Authenticate", "Native proxy session")
 			http.Error(responseWriter, "native proxy session required", http.StatusUnauthorized)
 			return
@@ -311,6 +317,8 @@ func (proxy *handler) ServeHTTP(responseWriter http.ResponseWriter, request *htt
 		request.URL.RawQuery = query.Encode()
 		responseWriter.Header().Add("Set-Cookie", nativeCookie)
 		responseWriter.Header().Add("Set-Cookie", nativeTokenCookie(proxy.apiToken))
+		responseWriter.Header().Set("Cache-Control", "no-store")
+		responseWriter.Header().Set("Referrer-Policy", "no-referrer")
 		http.Redirect(responseWriter, request, request.URL.RequestURI(), http.StatusFound)
 		return
 	}

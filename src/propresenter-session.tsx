@@ -33,7 +33,7 @@ export type ProPresenterCommands = {
   triggerPlaylistCue: (context: PlaylistItemContext, target: PresentationCueTarget) => Promise<void>;
   triggerPlaylistItem: (context: PlaylistItemContext) => Promise<void>;
   triggerLibraryCue: (context: LibraryPresentationContext, cueIndex: number) => Promise<void>;
-  triggerActiveGroup: (group: PresentationGroupIndex | ActiveGroupTarget) => Promise<void>; clearError: () => void;
+  triggerActiveGroup: (group: ActiveGroupTarget) => Promise<void>; clearError: () => void;
 };
 export type ProPresenterSession = { base: string; client: ProPresenterClient; state: CanonicalState | null; connection: Connection; commands: ProPresenterCommands; arrangementGeneration: number; arrangementVerifier: ArrangementTransitionVerifier };
 const SessionContext = createContext<ProPresenterSession | null>(null);
@@ -311,7 +311,7 @@ async function readActiveArrangementBaseline(client: ProPresenterClient, parentS
  * item with no explicit arrangement. Duplicate content remains ambiguous
  * unless its structure or optional runtime UUID disambiguates it.
  */
-export function resolveActiveCueIndex(context: PlaylistItemContext, target: PresentationCueTarget, slides: Slide[]): CueResolution {
+export function resolveActiveCueIndex(_context: PlaylistItemContext, target: PresentationCueTarget, slides: Slide[]): CueResolution {
   if (target.cueUuid) {
     const uuidMatches = slides.filter((slide) => slide.cueUuid === target.cueUuid);
     if (uuidMatches.length === 1) return { status: 'matched', cueIndex: uuidMatches[0].cueIndex };
@@ -322,47 +322,20 @@ export function resolveActiveCueIndex(context: PlaylistItemContext, target: Pres
   }
 
   const targetContent = cueContentKey(target);
-  const sameGroup = slides.filter((slide) => slide.groupName === target.groupName && slide.groupOccurrence === target.groupOccurrence);
-  const structuralContent = sameGroup.filter((slide) => cueContentKey(slide) === targetContent);
-  if (structuralContent.length === 1) return { status: 'matched', cueIndex: structuralContent[0].cueIndex };
-  if (structuralContent.length > 1) {
-    const byNeighbors = structuralContent.filter((slide) => neighborMatches(target, slide));
-    if (byNeighbors.length === 1) return { status: 'matched', cueIndex: byNeighbors[0].cueIndex };
-    const byOffset = structuralContent.filter((slide) => slide.slideOffset === target.slideOffset);
-    if (byOffset.length === 1) return { status: 'matched', cueIndex: byOffset[0].cueIndex };
-    return { status: 'ambiguous' };
+  // An index is reliable within the exact verified source snapshot, not across
+  // arrangements. Group occurrence and offset are derived from array order.
+  if (target.sourceArrangementFingerprint && target.sourceArrangementFingerprint === arrangementFingerprint(slides)) {
+    const exact = slides.find((slide) => slide.cueIndex === target.cueIndex && slide.groupKey === target.groupKey && cueContentKey(slide) === targetContent);
+    if (exact) return { status: 'matched', cueIndex: exact.cueIndex };
   }
-
-  // A repeated group name's occurrence can change when same-named groups are
-  // reordered by an arrangement. If the cue content is unique among that
-  // group name, it remains a safe group-scoped match without trusting the
-  // numeric group index or the old occurrence.
-  const sameGroupNameContent = slides.filter((slide) => slide.groupName === target.groupName && cueContentKey(slide) === targetContent);
-  if (sameGroupNameContent.length === 1) return { status: 'matched', cueIndex: sameGroupNameContent[0].cueIndex };
-  if (sameGroupNameContent.length > 1) {
-    const byNeighbors = sameGroupNameContent.filter((slide) => neighborMatches(target, slide));
-    if (byNeighbors.length === 1) return { status: 'matched', cueIndex: byNeighbors[0].cueIndex };
-    const byOffset = sameGroupNameContent.filter((slide) => slide.slideOffset === target.slideOffset);
-    if (byOffset.length === 1) return { status: 'matched', cueIndex: byOffset[0].cueIndex };
-    return { status: 'ambiguous' };
-  }
-
-  // If the group moved or was renamed, a unique global content match remains
-  // safe. Duplicate global content is deliberately not resolved by first
-  // match, especially when a same-named group was present in the source.
   const contentMatches = slides.filter((slide) => cueContentKey(slide) === targetContent);
-  if (contentMatches.length === 1) return { status: 'matched', cueIndex: contentMatches[0].cueIndex };
-  if (contentMatches.length > 1 && sameGroupNameContent.length === 0 && sameGroup.length === 0) {
-    const byNeighbors = contentMatches.filter((slide) => neighborMatches(target, slide));
+  const sameName = contentMatches.filter((slide) => slide.groupName === target.groupName);
+  const candidates = sameName.length ? sameName : contentMatches;
+  if (candidates.length === 1) return { status: 'matched', cueIndex: candidates[0].cueIndex };
+  if (candidates.length > 1) {
+    const byNeighbors = candidates.filter((slide) => neighborMatches(target, slide));
     if (byNeighbors.length === 1) return { status: 'matched', cueIndex: byNeighbors[0].cueIndex };
     return { status: 'ambiguous' };
-  }
-
-  // An item without a named arrangement uses the ordinary presentation order.
-  // Still require exact content at that position; never trust the number alone.
-  if (context.arrangementName === null) {
-    const positional = slides.find((slide) => Number(slide.cueIndex) === Number(target.cueIndex));
-    if (positional && cueContentKey(positional) === targetContent) return { status: 'matched', cueIndex: positional.cueIndex };
   }
   return { status: 'not-found' };
 }
@@ -399,7 +372,10 @@ export async function readSnapshot(client: ProPresenterClient, revision: number,
 }
 
 export function ProPresenterSessionProvider({ settings, children }: { settings: ConnectionSettings; children: React.ReactNode }) {
-  const base = apiBase(settings); const client = useMemo(() => new ProPresenterClient(base), [base]); const queryClient = useQueryClient();
+  const base = apiBase(settings);
+  const sessionAbort = useMemo(() => new AbortController(), [base]);
+  useEffect(() => () => sessionAbort.abort(), [sessionAbort]);
+  const client = useMemo(() => new ProPresenterClient(base), [base]); const queryClient = useQueryClient();
   const revision = useRef(0);
   const accepted = useRef<{ base: string; state: CanonicalState | null }>({ base, state: null });
   const lastSuccessfulPollAt = useRef<number | null>(null);
@@ -444,6 +420,7 @@ export function ProPresenterSessionProvider({ settings, children }: { settings: 
   const commandTail = useRef<Promise<void>>(Promise.resolve()); const commandReconciliation = useRef<Promise<void> | null>(null); const reconciliationQueued = useRef(false); const queuedCommands = useRef(0); const [pending, setPending] = useState(false); const [commandError, setCommandError] = useState<string | null>(null);
   const commands = useMemo<ProPresenterCommands>(() => {
     const scheduleReconciliation = () => {
+      if (sessionAbort.signal.aborted) return;
       if (commandReconciliation.current) {
         // A read already in flight may observe an intermediate device state.
         // Remember the later command so a final read is started when it ends.
@@ -462,6 +439,7 @@ export function ProPresenterSessionProvider({ settings, children }: { settings: 
       commandReconciliation.current = tracked;
     };
     const run = async (command: (deadline: number, signal: AbortSignal) => Promise<void>) => {
+      if (sessionAbort.signal.aborted) throw commandFailure('이전 연결의 명령은 실행하지 않습니다.', '/v1/trigger');
       if (queuedCommands.current >= COMMAND_QUEUE_LIMIT) {
         const error = commandFailure('명령이 너무 빠르게 쌓였습니다. 잠시 후 다시 시도해 주세요.', '/v1/trigger');
         setCommandError(error.message);
@@ -473,9 +451,12 @@ export function ProPresenterSessionProvider({ settings, children }: { settings: 
       const execute = async () => {
         setCommandError(null);
         const controller = new AbortController();
+        const cancelSession = () => controller.abort();
+        sessionAbort.signal.addEventListener('abort', cancelSession, { once: true });
         const deadlineTimer = globalThis.setTimeout(() => controller.abort(), Math.max(1, commandDeadline - Date.now()));
         let commandStarted = false;
         try {
+          if (sessionAbort.signal.aborted) throw commandFailure('이전 연결의 명령은 실행하지 않습니다.', '/v1/trigger');
           if (Date.now() - enqueuedAt > COMMAND_QUEUE_MAX_AGE_MS) {
             throw commandFailure('오래된 명령은 실행하지 않았습니다. 현재 상태를 확인한 뒤 다시 시도해 주세요.', '/v1/trigger');
           }
@@ -489,10 +470,11 @@ export function ProPresenterSessionProvider({ settings, children }: { settings: 
           throw failure;
         } finally {
           globalThis.clearTimeout(deadlineTimer);
+          sessionAbort.signal.removeEventListener('abort', cancelSession);
           // One completion schedules one coalesced reconciliation. If another
           // command finished while it was in flight, the scheduler performs a
           // final pass instead of duplicating this completion's read.
-          if (commandStarted) scheduleReconciliation();
+          if (commandStarted && !sessionAbort.signal.aborted) scheduleReconciliation();
           queuedCommands.current -= 1;
           setPending(queuedCommands.current > 0);
         }
@@ -537,13 +519,23 @@ export function ProPresenterSessionProvider({ settings, children }: { settings: 
         if (canonicalPlaylistItemMatches(candidate, context)) finish(() => resolve(candidate!));
       });
     };
+    const assertPlaylistItem = async (context: PlaylistItemContext, signal: AbortSignal) => {
+      const detail = await client.playlist(context.playlistId, signal);
+      const matches = normalizePlaylistItems(detail).filter((item) => item.id === context.playlistItemId);
+      const item = matches[0];
+      if (detail.id.uuid !== context.playlistId || matches.length !== 1 || !item
+        || item.index !== context.playlistItemIndex || item.type !== context.kind
+        || item.presentationId !== context.presentationId || item.arrangementName !== context.arrangementName) {
+        throw commandFailure('재생목록 항목이 변경되었습니다. 목록을 갱신한 뒤 다시 선택해 주세요.', '/v1/playlist/{playlist_id}/{index}/trigger');
+      }
+    };
     const triggerPlaylistCue = async (context: PlaylistItemContext, target: PresentationCueTarget, commandDeadline: number, signal: AbortSignal) => {
       if (signal.aborted || Date.now() >= commandDeadline) throw commandFailure('명령 처리 시간이 초과되어 실행을 중단했습니다.', '/v1/presentation/active/{index}/trigger');
       if (!context.presentationId) throw commandFailure('프레젠테이션이 아닌 재생목록 항목은 cue를 실행할 수 없습니다.', `/v1/playlist/${encodeURIComponent(context.playlistId)}/${context.playlistItemIndex}/trigger`);
       const cachedState = queryClient.getQueryData<CanonicalState>(sessionKey(base));
       const currentCommandState = commandState(cachedState, latestState.current);
       const alreadyActive = isActivePlaylistContext(currentCommandState, context) || isCurrentContext(currentCommandState, context);
-      const needsActiveArrangementEvidence = alreadyActive && context.source === 'playlist' && context.arrangementName !== null;
+      const needsActiveArrangementEvidence = alreadyActive && context.source === 'playlist';
       if (needsActiveArrangementEvidence && !target.sourceArrangementFingerprint) {
         throw commandFailure('현재 playlist arrangement의 최신 snapshot이 없어 cue를 안전하게 실행하지 않았습니다.', '/v1/presentation/active/{index}/trigger');
       }
@@ -566,6 +558,8 @@ export function ProPresenterSessionProvider({ settings, children }: { settings: 
           // payload after activation will not be trusted without it.
         }
         if (Date.now() >= commandDeadline) throw commandFailure('명령 처리 시간이 초과되어 실행을 중단했습니다.', '/v1/playlist/{playlist_id}/{index}/trigger');
+        await assertPlaylistItem(context, signal);
+        if (signal.aborted || Date.now() >= commandDeadline) throw commandFailure('명령 처리 시간이 초과되었습니다.', '/v1/playlist/{playlist_id}/{index}/trigger');
         await client.triggerPlaylistItem(context.playlistId, context.playlistItemIndex, signal);
         await waitForPlaylistContext(context, commandDeadline, signal);
       }
@@ -585,7 +579,7 @@ export function ProPresenterSessionProvider({ settings, children }: { settings: 
           const activeSlides = flattenSlides(activePresentation, 'active-arrangement');
           const activeId = presentationIdOf(activePresentation);
           const requiresArrangementEvidence = Boolean(
-            !alreadyActive && context.arrangementName !== null && (baseline === null || baseline.presentationId === context.presentationId),
+            !alreadyActive && (baseline === null || baseline.presentationId === null || baseline.presentationId === context.presentationId),
           );
           const alreadyActiveArrangementFingerprint = needsActiveArrangementEvidence
             ? target.sourceArrangementFingerprint ?? null
@@ -751,20 +745,25 @@ export function ProPresenterSessionProvider({ settings, children }: { settings: 
         await client.triggerActiveArrangementCue(target.cueIndex, signal);
       }),
       triggerPlaylistCue: (context, target) => run((deadline, signal) => triggerPlaylistCue(context, target, deadline, signal)),
-      triggerPlaylistItem: (context) => run((_, signal) => client.triggerPlaylistItem(context.playlistId, context.playlistItemIndex, signal)),
+      triggerPlaylistItem: (context) => run(async (deadline, signal) => {
+        await assertPlaylistItem(context, signal);
+        if (signal.aborted || Date.now() >= deadline) throw commandFailure('명령 처리 시간이 초과되었습니다.', '/v1/playlist/{playlist_id}/{index}/trigger');
+        await client.triggerPlaylistItem(context.playlistId, context.playlistItemIndex, signal);
+      }),
       triggerLibraryCue: (context, cueIndex) => run((_, signal) => client.triggerLibraryCue(context.libraryName || context.libraryId, context.presentationId, cueIndex, signal)),
       triggerActiveGroup: (group) => run(async (deadline, signal) => {
-        const path = `/v1/presentation/active/group/${typeof group === 'number' ? group : group.index}/trigger`;
+        const path = '/v1/presentation/active/group/{group_id}/trigger';
+        if (!group || typeof group !== 'object') throw commandFailure('검증된 그룹 대상이 필요합니다.', path);
         const current = await freshState(path, true, deadline, signal);
-        const target = typeof group === 'number' ? null : group;
-        if (target && (target.verified !== true
+        const target = group;
+        if (target.verified !== true
           || target.transitionGeneration !== arrangementVerifier.currentGeneration
           || !arrangementVerifier.isVerified(current, target.arrangementFingerprint, target.transitionGeneration)
           || current.presentationId !== target.presentationId
-          || (current.playlistItem?.cacheKey ?? null) !== target.playlistItemCacheKey)) {
+          || (current.playlistItem?.cacheKey ?? null) !== target.playlistItemCacheKey) {
           throw commandFailure('화면이 전환 중이어서 이전 presentation의 그룹을 실행하지 않았습니다.', path);
         }
-        if (target) {
+        {
           await revalidatePresentation(target.presentationId, path, signal);
           const active = await client.activePresentation(signal);
           const activeId = presentationIdOf(active);
@@ -773,10 +772,13 @@ export function ProPresenterSessionProvider({ settings, children }: { settings: 
           if ((activeId && activeId !== target.presentationId) || arrangementFingerprint(activeSlides) !== target.arrangementFingerprint || !groupExists) throw commandFailure('현재 active arrangement에서 선택한 그룹을 확인하지 못했습니다.', path);
         }
         if (signal.aborted || Date.now() >= deadline) throw commandFailure('명령 처리 시간이 초과되어 실행을 중단했습니다.', path);
-        await client.triggerActivePresentationGroup(String(typeof group === 'number' ? group : group.index), signal);
+        const finalPlaylist = await client.activePlaylist(signal);
+        if ((finalPlaylist.presentation?.playlist?.uuid ?? null) !== current.playlistId || (finalPlaylist.presentation?.item?.uuid ?? null) !== current.playlistItemId || (finalPlaylist.presentation?.item?.index ?? null) !== current.playlistItemIndex) throw commandFailure('명령 직전에 재생목록 항목이 변경되었습니다.', path);
+        if (signal.aborted || Date.now() >= deadline) throw commandFailure('명령 처리 시간이 초과되었습니다.', path);
+        await client.triggerActivePresentationGroup(String(target.index), signal);
       }), clearError: () => setCommandError(null),
     };
-  }, [base, client, commandError, pending, queryClient]);
+  }, [base, client, commandError, pending, queryClient, sessionAbort]);
   const value = useMemo(() => ({ base, client, state, connection, commands, arrangementGeneration, arrangementVerifier }), [base, client, state, connection, commands, arrangementGeneration, arrangementVerifier]);
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;
 }

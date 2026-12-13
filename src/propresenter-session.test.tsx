@@ -130,6 +130,26 @@ describe('thumbnail endpoint selection', () => {
 });
 
 describe('transport command deadlines', () => {
+  it('bounds a response whose headers arrived but body never finishes', async () => {
+    vi.useFakeTimers();
+    try {
+      const client = new ProPresenterClient('', async () => new Response(new ReadableStream<Uint8Array>({
+        start(controller) { controller.enqueue(new TextEncoder().encode('{')); },
+      })));
+      const rejected = expect(client.presentationPosition()).rejects.toMatchObject({ kind: 'network' });
+      await vi.advanceTimersByTimeAsync(2_500);
+      await rejected;
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('does not dispatch a request when the parent signal is already aborted', async () => {
+    const fetcher = vi.fn(async () => new Response(null, { status: 204 }));
+    const controller = new AbortController();
+    controller.abort();
+    const client = new ProPresenterClient('', fetcher);
+    await expect(client.next(controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
   it('rejects an unresponsive command even when its fetch ignores abort', async () => {
     vi.useFakeTimers();
     try {
@@ -194,8 +214,8 @@ describe('shared command service', () => {
       verified: true,
       fetchedAt: Date.now(),
     })).rejects.toMatchObject({ kind: 'command' });
-    await session!.commands.triggerActiveGroup(1 as never);
-    expect(calls).toContain('/v1/presentation/active/group/1/trigger');
+    await expect(session!.commands.triggerActiveGroup(1 as never)).rejects.toMatchObject({ kind: 'command' });
+    expect(calls).not.toContain('/v1/presentation/active/group/1/trigger');
   });
 
   it('accepts a valid enriched playlist group even when the root cache is raw', async () => {
