@@ -35,3 +35,23 @@ test('stale playlist index cannot activate the inserted media', async ({ page, r
   expect(state.events).toEqual([]);
   expect(state.current).toBe('item-a');
 });
+
+
+test('Controller and Remote reconcile two sequential transport commands', async ({ page, context, request }) => {
+  await page.goto('/');
+  await expect(page.locator('.top-live-badge')).toContainText('연결됨');
+  const remote = await context.newPage();
+  await remote.goto('/remote');
+  await expect(remote.locator('.remote-status')).toContainText('연결됨');
+  await remote.locator('.remote-control.next').click();
+  await expect(page.locator('.control-app')).toHaveAttribute('data-slide-index', '1');
+  await expect(remote.locator('.remote-app')).toHaveAttribute('data-slide-index', '1');
+  await remote.locator('.remote-control.previous').click();
+  await expect(page.locator('.control-app')).toHaveAttribute('data-slide-index', '0');
+  await expect(remote.locator('.remote-app')).toHaveAttribute('data-slide-index', '0');
+  const state = await (await request.get('/__test/state')).json();
+  expect(state.events).toEqual([
+    { path: '/v1/trigger/next', target: 'item-a' },
+    { path: '/v1/trigger/previous', target: 'item-a' },
+  ]);
+});

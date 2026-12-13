@@ -493,8 +493,9 @@ function SessionProviderInstance({ settings, children }: { settings: ConnectionS
           commandStarted = true;
           await command(commandDeadline, controller.signal);
         } catch (error) {
-          const failure = controller.signal.aborted || Date.now() >= commandDeadline
-            ? commandFailure('명령 처리 시간이 초과되어 실행을 중단했습니다.', '/v1/trigger')
+          const classified = error instanceof ProPresenterApiError && error.outcome;
+          const failure = classified ? error : controller.signal.aborted || Date.now() >= commandDeadline
+            ? new ProPresenterApiError('명령 처리 시간이 초과되어 추가 실행을 중단했습니다.', '/v1/trigger', null, 'command', 'not-sent')
             : error;
           setCommandError(failure instanceof Error ? failure.message : 'ProPresenter 명령을 전달할 수 없습니다.');
           throw failure;
@@ -514,6 +515,7 @@ function SessionProviderInstance({ settings, children }: { settings: ConnectionS
       return result;
     };
     const waitForPlaylistContext = (context: PlaylistItemContext, commandDeadline: number, signal: AbortSignal): Promise<CanonicalState> => {
+      if (signal.aborted) return Promise.reject(commandFailure('재생목록 전환 확인이 취소되었습니다.', '/v1/playlist/{playlist_id}/{index}/trigger'));
       const current = commandState(queryClient.getQueryData<CanonicalState>(sessionKey(base)), latestState.current);
       if (canonicalPlaylistItemMatches(current, context)) return Promise.resolve(current!);
       return new Promise<CanonicalState>((resolve, reject) => {
@@ -553,7 +555,8 @@ function SessionProviderInstance({ settings, children }: { settings: ConnectionS
       const detail = await client.playlist(context.playlistId, signal);
       const matches = normalizePlaylistItems(detail).filter((item) => item.id === context.playlistItemId);
       const item = matches[0];
-      if (detail.id.uuid !== context.playlistId || matches.length !== 1 || !item
+      const indexMatches = normalizePlaylistItems(detail).filter((entry) => entry.index === context.playlistItemIndex);
+      if (detail.id.uuid !== context.playlistId || matches.length !== 1 || indexMatches.length !== 1 || !item
         || item.index !== context.playlistItemIndex || item.type !== context.kind
         || item.presentationId !== context.presentationId || item.arrangementName !== context.arrangementName) {
         throw commandFailure('재생목록 항목이 변경되었습니다. 목록을 갱신한 뒤 다시 선택해 주세요.', '/v1/playlist/{playlist_id}/{index}/trigger');
@@ -578,6 +581,8 @@ function SessionProviderInstance({ settings, children }: { settings: ConnectionS
       }
       if (alreadyActive && (await client.layerStatus(signal)).slide !== true) throw commandFailure('슬라이드 출력 상태가 변경되어 실행하지 않았습니다.', '/v1/presentation/active/{index}/trigger');
       let baseline: { fingerprint: string; presentationId: string | null } | null = null;
+      let activationAccepted = false;
+      try {
       if (!alreadyActive) {
         // Capture the arrangement before the playlist transition. This is the
         // only safe way to reject a UUID-less stale payload that happens to
@@ -593,6 +598,7 @@ function SessionProviderInstance({ settings, children }: { settings: ConnectionS
         await assertPlaylistItem(context, signal);
         if (signal.aborted || Date.now() >= commandDeadline) throw commandFailure('명령 처리 시간이 초과되었습니다.', '/v1/playlist/{playlist_id}/{index}/trigger');
         await client.triggerPlaylistItem(context.playlistId, context.playlistItemIndex, signal);
+        activationAccepted = true;
         await waitForPlaylistContext(context, commandDeadline, signal);
       }
       const deadline = Math.min(Date.now() + ACTIVE_ARRANGEMENT_TIMEOUT_MS, commandDeadline);
@@ -600,11 +606,12 @@ function SessionProviderInstance({ settings, children }: { settings: ConnectionS
       let resolvedFingerprint: string | null = null;
       let unknownFingerprint: string | null = null;
       let unknownStableReads = 0;
-      while (Date.now() < deadline && cueIndex === null) {
+      while (!signal.aborted && Date.now() < deadline && cueIndex === null) {
         const remaining = Math.max(1, deadline - Date.now());
         const abortController = new AbortController();
         const abortFromCommand = () => abortController.abort();
         signal.addEventListener('abort', abortFromCommand, { once: true });
+        if (signal.aborted) abortFromCommand();
         const timeout = globalThis.setTimeout(() => abortController.abort(), remaining);
         try {
           const activePresentation = await client.activePresentation(abortController.signal);
@@ -725,6 +732,7 @@ function SessionProviderInstance({ settings, children }: { settings: ConnectionS
         throw commandFailure('cue 실행 직전에 재생목록 항목이 변경되어 실행하지 않았습니다.', '/v1/presentation/active/{index}/trigger');
       }
       if (signal.aborted || Date.now() >= commandDeadline) throw commandFailure('명령 처리 시간이 초과되어 실행을 중단했습니다.', '/v1/presentation/active/{index}/trigger');
+      if ((await client.layerStatus(signal)).slide !== true) throw commandFailure('슬라이드 출력 상태가 변경되어 실행하지 않았습니다.', '/v1/presentation/active/{index}/trigger');
       const finalActive = await client.activePresentation(signal);
       const finalActiveId = presentationIdOf(finalActive);
       const finalFingerprint = arrangementFingerprint(flattenSlides(finalActive, 'active-arrangement'));
@@ -736,6 +744,13 @@ function SessionProviderInstance({ settings, children }: { settings: ConnectionS
       if (Date.now() >= commandDeadline) throw commandFailure('명령 처리 시간이 초과되어 실행을 중단했습니다.', '/v1/presentation/active/{index}/trigger');
       if (signal.aborted || Date.now() >= commandDeadline) throw commandFailure('명령 처리 시간이 초과되어 실행을 중단했습니다.', '/v1/presentation/active/{index}/trigger');
       await client.triggerActiveArrangementCue(cueIndex, signal);
+      } catch (error) {
+        if (!activationAccepted) throw error;
+        const original = error instanceof ProPresenterApiError ? error : null;
+        const detail = error instanceof Error ? error.message : '선택한 cue 실행을 완료하지 못했습니다.';
+        throw new ProPresenterApiError('부분 성공: 재생목록 활성화 요청은 성공했으나 최종 cue를 확인하지 못했습니다. ' + detail,
+          original?.path ?? '/v1/presentation/active/{index}/trigger', original?.status ?? null, original?.kind ?? 'command', 'partial');
+      }
     };
     const freshState = async (path: string, requireSlideOutput = false, commandDeadline = Date.now() + COMMAND_TOTAL_DEADLINE_MS, signal?: AbortSignal): Promise<CanonicalState> => {
       if (signal?.aborted || Date.now() >= commandDeadline) throw commandFailure('명령 처리 시간이 초과되어 현재 상태를 확인하지 못했습니다.', path);
@@ -785,6 +800,7 @@ function SessionProviderInstance({ settings, children }: { settings: ConnectionS
           || !slides.some((slide) => slide.cueIndex === target.cueIndex && slide.groupKey === target.groupKey && cueContentKey(slide) === cueContentKey(target))) {
           throw commandFailure('현재 슬라이드가 변경되어 실행하지 않았습니다.', path);
         }
+        if ((await client.layerStatus(signal)).slide !== true) throw commandFailure('슬라이드 출력 상태가 변경되었습니다.', path);
         const playlist = await client.activePlaylist(signal);
         if (playlist.presentation?.playlist || playlist.presentation?.item) throw commandFailure('현재 재생목록이 변경되어 실행하지 않았습니다.', path);
         if (signal.aborted || Date.now() >= deadline) throw commandFailure('명령 처리 시간이 초과되었습니다.', path);
@@ -830,6 +846,8 @@ function SessionProviderInstance({ settings, children }: { settings: ConnectionS
           if ((activeId && activeId !== target.presentationId) || arrangementFingerprint(activeSlides) !== target.arrangementFingerprint || !groupExists) throw commandFailure('현재 active arrangement에서 선택한 그룹을 확인하지 못했습니다.', path);
         }
         if (signal.aborted || Date.now() >= deadline) throw commandFailure('명령 처리 시간이 초과되어 실행을 중단했습니다.', path);
+        if (Date.now() - target.fetchedAt > 3_000 || (await client.layerStatus(signal)).slide !== true) throw commandFailure('그룹 또는 슬라이드 출력 상태를 다시 확인해 주세요.', path);
+        if (current.playlistItem) await assertPlaylistItem(current.playlistItem, signal);
         const finalPlaylist = await client.activePlaylist(signal);
         if ((finalPlaylist.presentation?.playlist?.uuid ?? null) !== current.playlistId || (finalPlaylist.presentation?.item?.uuid ?? null) !== current.playlistItemId || (finalPlaylist.presentation?.item?.index ?? null) !== current.playlistItemIndex) throw commandFailure('명령 직전에 재생목록 항목이 변경되었습니다.', path);
         if (signal.aborted || Date.now() >= deadline) throw commandFailure('명령 처리 시간이 초과되었습니다.', path);

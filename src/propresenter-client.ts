@@ -14,12 +14,15 @@ export type LibraryResponse = paths['/v1/library/{library_id}']['get']['response
 
 const REQUEST_TIMEOUT_MS = 2_500;
 
+export type CommandOutcome = 'not-sent' | 'unknown' | 'http-error' | 'partial';
+
 export class ProPresenterApiError extends Error {
   constructor(
     message: string,
     readonly path: string,
     readonly status: number | null = null,
     readonly kind: 'network' | 'http' | 'decode' | 'command' = 'network',
+    readonly outcome?: CommandOutcome,
   ) {
     super(message);
     this.name = 'ProPresenterApiError';
@@ -470,7 +473,7 @@ export function connectionUrl(settings: ConnectionSettings): string {
 export class ProPresenterClient {
   constructor(readonly base: string, private readonly fetcher: typeof fetch = fetch) {}
 
-  private async request<T>(path: string, signal: AbortSignal | undefined, consume: (response: Response) => Promise<T>): Promise<T> {
+  private async request<T>(path: string, signal: AbortSignal | undefined, consume: (response: Response) => Promise<T>, onDispatch?: () => void): Promise<T> {
     const controller = new AbortController();
     let rejectRace: ((reason?: unknown) => void) | null = null;
     const abortError = () => {
@@ -492,9 +495,11 @@ export class ProPresenterClient {
       if (signal?.aborted) { abort(); return await cancellation; }
       const fetchPromise = Promise.resolve().then(() => {
         if (controller.signal.aborted) throw abortError();
+        onDispatch?.();
         return this.fetcher.call(globalThis, `${this.base}${path}`, {
         cache: 'no-store',
-        headers: { Accept: 'application/json', ...(this.base === '' && !path.includes('?') ? { 'X-ProPresenter-Command': '1' } : {}) },
+        ...(onDispatch ? { redirect: 'error' as const } : {}),
+        headers: { Accept: 'application/json', ...(this.base === '' && onDispatch ? { 'X-ProPresenter-Command': '1' } : {}) },
         signal: controller.signal,
       }); });
       // A non-standard fetch receiver may ignore AbortController. Keep its
@@ -555,7 +560,27 @@ export class ProPresenterClient {
   }
 
   private async command(path: string, signal?: AbortSignal): Promise<void> {
-    await this.request(path, signal, async (response) => { if (response.body) void response.body.cancel().catch(() => undefined); });
+    let dispatched = false;
+    try {
+      await this.request(path, signal, async (response) => {
+        if (response.body) void response.body.cancel().catch(() => undefined);
+      }, () => { dispatched = true; });
+    } catch (error) {
+      // A transport failure after dispatch cannot establish that a GET trigger
+      // did not execute. Never automatically retry it or describe it as unsent.
+      if (!dispatched) {
+        if (error instanceof Error) Object.assign(error, { outcome: 'not-sent' });
+        throw error;
+      }
+      const original = error instanceof ProPresenterApiError ? error : null;
+      const outcome = original?.kind === 'http' && original.status !== null && original.status < 500
+        ? 'http-error' : 'unknown';
+      const detail = error instanceof Error ? error.message : '명령 응답 확인 실패';
+      const message = outcome === 'unknown'
+        ? detail + ' · 실행 여부 불명: 현재 출력을 확인한 뒤 다시 조작해 주세요.'
+        : detail + ' · 서버가 오류 응답을 반환했습니다.';
+      throw new ProPresenterApiError(message, path, original?.status ?? null, original?.kind ?? 'network', outcome);
+    }
   }
 
   presentationPosition(signal?: AbortSignal) { return this.getJson<PresentationPositionResponse>('/v1/presentation/slide_index?chunked=false', signal); }

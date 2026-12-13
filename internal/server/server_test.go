@@ -371,3 +371,9 @@ func response(request *http.Request, status int, header http.Header, body string
 		Request:       request,
 	}
 }
+
+func TestPairedRouteRejectsNestedEncodingAndControls(t *testing.T) {
+	for _, path := range []string{"/v1/presentation/a%252fb", "/v1/presentation/%252e%252e", "/v1/presentation/a%0Ab", "/v1/presentation/a%7Fb"} {
+		if allowed, _ := apiRoute(path); allowed { t.Errorf("unsafe path allowed: %s", path) }
+	}
+}

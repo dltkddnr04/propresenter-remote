@@ -146,6 +146,7 @@ func newReverseProxy(target *url.URL, client *http.Client, isProPresenter bool, 
 			removeHopByHopHeaders(response.Header)
 			response.Header.Set("X-Content-Type-Options", "nosniff")
 			response.Header.Set("Referrer-Policy", "no-referrer")
+			if isProPresenter && apiToken != "" { response.Header.Set("Cache-Control", "no-store") }
 			if !isProPresenter && isHTMLResponse(response) {
 				response.Header.Add("Set-Cookie", nativeCookie)
 				if apiToken != "" {
@@ -298,9 +299,10 @@ func apiRoute(rawPath string) (allowed, command bool) {
 	parts := strings.Split(strings.TrimPrefix(rawPath, "/"), "/")
 	for i, part := range parts {
 		decoded, err := url.PathUnescape(part)
-		if err != nil || decoded == "" || decoded == "." || decoded == ".." || strings.ContainsAny(decoded, "/\\\x00") {
+		if err != nil || decoded == "" || decoded == "." || decoded == ".." || strings.ContainsAny(decoded, "/\\%\x00") {
 			return false, false
 		}
+		for _, ch := range decoded { if ch < 32 || ch == 127 { return false, false } }
 		parts[i] = decoded
 	}
 	if len(parts) < 2 || parts[0] != "v1" { return false, false }

@@ -151,8 +151,17 @@ describe('transport command deadlines', () => {
     const controller = new AbortController();
     controller.abort();
     const client = new ProPresenterClient('', fetcher);
-    await expect(client.next(controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    await expect(client.next(controller.signal)).rejects.toMatchObject({ name: 'AbortError', outcome: 'not-sent' });
     expect(fetcher).not.toHaveBeenCalled();
+  });
+  it('does not follow a redirect or retry an uncertain command', async () => {
+    const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      expect(init?.redirect).toBe('error');
+      throw new TypeError('redirect or lost response');
+    });
+    const client = new ProPresenterClient('', fetcher);
+    await expect(client.next()).rejects.toMatchObject({ outcome: 'unknown', kind: 'network' });
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
   it('rejects an unresponsive command even when its fetch ignores abort', async () => {
     vi.useFakeTimers();
@@ -160,7 +169,7 @@ describe('transport command deadlines', () => {
       const fetcher = vi.fn(() => new Promise<Response>(() => undefined));
       const client = new ProPresenterClient('', fetcher);
       const command = client.next();
-      const rejected = expect(command).rejects.toMatchObject({ kind: 'network', path: '/v1/trigger/next' });
+      const rejected = expect(command).rejects.toMatchObject({ kind: 'network', path: '/v1/trigger/next', outcome: 'unknown' });
 
       await vi.advanceTimersByTimeAsync(2_500);
       await rejected;
@@ -765,7 +774,7 @@ describe('shared command service', () => {
     await vi.waitFor(() => expect(session?.connection.status).toBe('connected'));
 
     const context = { source: 'playlist' as const, playlistId: 'playlist-a', playlistName: 'Playlist A', playlistItemId: 'item-b', playlistItemIndex: asPlaylistItemIndex(2)!, presentationId: 'presentation-b', arrangementName: 'Full', kind: 'presentation' as const, name: 'Presentation B', cacheKey: 'playlist-a:item-b:2:presentation-b:Full' };
-    await expect(session!.commands.triggerPlaylistCue(context, cueTarget(0, 'Target', '1'))).rejects.toMatchObject({ kind: 'command' });
+    await expect(session!.commands.triggerPlaylistCue(context, cueTarget(0, 'Target', '1'))).rejects.toMatchObject({ kind: 'command', outcome: 'partial' });
     expect(calls).not.toContain('/v1/presentation/active/0/trigger');
     await vi.waitFor(() => expect(session?.commands.pending).toBe(false));
     await expect(session!.commands.next()).resolves.toBeUndefined();
@@ -803,7 +812,7 @@ describe('shared command service', () => {
     await expect(session!.commands.triggerPlaylistCue(context, target)).rejects.toMatchObject({ kind: 'command' });
     expect(calls).not.toContain('/v1/playlist/playlist-a/2/trigger');
     moved = false;
-    await expect(session!.commands.triggerPlaylistCue(context, target)).rejects.toMatchObject({ kind: 'http', path: '/v1/playlist/playlist-a/2/trigger' });
+    await expect(session!.commands.triggerPlaylistCue(context, target)).rejects.toMatchObject({ kind: 'http', path: '/v1/playlist/playlist-a/2/trigger', outcome: 'unknown' });
     await vi.waitFor(() => expect(session?.commands.pending).toBe(false));
     await vi.waitFor(() => expect(session?.commands.error).toContain('503'));
     await expect(session!.commands.next()).resolves.toBeUndefined();
