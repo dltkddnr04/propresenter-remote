@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -64,6 +65,17 @@ func main() {
 	}
 }
 
+// The fallback is a signed resource of the .app bundle. Standalone go run
+// remains supported without bundled resources.
+func bundledFrontend() fs.FS {
+	executable, err := os.Executable()
+	if err != nil { return nil }
+	dir := filepath.Join(filepath.Dir(executable), "..", "Resources", "offline")
+	root := os.DirFS(dir)
+	if info, err := fs.Stat(root, "index.html"); err != nil || info.IsDir() { return nil }
+	return root
+}
+
 func run(args []string) error {
 	return runForOS(args, runtime.GOOS, openBrowser)
 }
@@ -101,7 +113,7 @@ func runForOS(args []string, goos string, open func(string) error) error {
 	if err != nil {
 		return fmt.Errorf("create native proxy session token: %w", err)
 	}
-	proxyHandler := server.NewHandlerWithToken(config.workerURL, config.propresenterURL, &http.Client{Timeout: outboundHTTPTimeout}, apiToken)
+	proxyHandler := server.NewHandlerWithFallback(config.workerURL, config.propresenterURL, &http.Client{Timeout: outboundHTTPTimeout}, apiToken, bundledFrontend())
 	httpServer := &http.Server{
 		Handler:           proxyHandler,
 		ReadTimeout:       config.readTimeout,

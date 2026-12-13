@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"testing/fstest"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -376,4 +377,41 @@ func TestPairedRouteRejectsNestedEncodingAndControls(t *testing.T) {
 	for _, path := range []string{"/v1/presentation/a%252fb", "/v1/presentation/%252e%252e", "/v1/presentation/a%0Ab", "/v1/presentation/a%7Fb"} {
 		if allowed, _ := apiRoute(path); allowed { t.Errorf("unsafe path allowed: %s", path) }
 	}
+}
+
+func TestBundledFrontendFallbackIsolatedAndAuthenticated(t *testing.T) {
+	offline := fstest.MapFS{
+		"index.html": &fstest.MapFile{Data: []byte("<html><script src='/__pp_offline/assets/bundle.js'></script>offline</html>")},
+		"assets/bundle.js": &fstest.MapFile{Data: []byte("offline JS")},
+	}
+	calls := 0
+	fail := false
+	network := false
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if req.URL.Host == "propresenter.local" { return response(req, 503, nil, "device error"), nil }
+		if network { return nil, errors.New("offline") }
+		if fail { return response(req, 503, http.Header{"Content-Type": {"text/plain"}, "X-Worker-Error": {"old"}}, "worker error"), nil }
+		return response(req, 200, http.Header{"Content-Type": {"text/html"}}, "online UI"), nil
+	})
+	h := NewHandlerWithFallback("http://worker.local", "http://propresenter.local", &http.Client{Transport: transport}, "test-token", offline)
+	get := func(path string, authenticated bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "http://proxy.local"+path, nil)
+		if authenticated { req.AddCookie(&http.Cookie{Name: nativeTokenCookieName, Value: "test-token"}) }
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	if r := get("/", true); r.Code != 200 || r.Body.String() != "online UI" { t.Fatalf("online response: %d %s", r.Code, r.Body.String()) }
+	fail = true
+	if r := get("/remote", true); r.Code != 200 || !strings.Contains(r.Body.String(), "offline</html>") || r.Header().Get("X-Worker-Error") != "" || r.Header().Get("X-ProPresenter-Frontend") != "bundled" { t.Fatalf("fallback: %d %v %s", r.Code, r.Header(), r.Body.String()) }
+	network = true
+	if r := get("/", true); r.Code != 200 || r.Header().Get("X-ProPresenter-Frontend") != "bundled" { t.Fatalf("network fallback: %d", r.Code) }
+	before := calls
+	if r := get("/__pp_offline/assets/bundle.js", true); r.Code != 200 || r.Body.String() != "offline JS" { t.Fatalf("asset: %d %s", r.Code, r.Body.String()) }
+	if r := get("/__pp_offline/assets/bundle.js", false); r.Code != 401 { t.Fatalf("unauthenticated asset: %d", r.Code) }
+	if r := get("/__pp_offline/assets/../index.html", true); r.Code != 404 { t.Fatalf("traversal: %d", r.Code) }
+	if r := get("/?offline=1", true); r.Code != 200 || r.Header().Get("X-ProPresenter-Frontend") != "bundled" { t.Fatalf("manual fallback: %d", r.Code) }
+	if calls != before { t.Fatalf("local resources contacted upstream") }
+	if r := get("/v1/status/layers", true); r.Code != 503 || r.Body.String() != "device error" { t.Fatalf("API fallback must never hide device failure: %d %s", r.Code, r.Body.String()) }
 }

@@ -6,7 +6,7 @@ if [ "$(uname -s)" != "Darwin" ]; then
   exit 1
 fi
 
-for tool in go lipo codesign plutil; do
+for tool in go lipo codesign plutil npm; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "error: required tool '$tool' was not found in PATH." >&2
     exit 1
@@ -26,6 +26,10 @@ AMD64_BINARY="$ARCH_BUILD_DIR/amd64/ProPresenter Remote"
 
 rm -rf "$APP_DIR" "$ARCH_BUILD_DIR"
 mkdir -p "$MACOS_DIR" "$(dirname -- "$ARM64_BINARY")" "$(dirname -- "$AMD64_BINARY")"
+# A separately based Vite build prevents offline HTML from fetching Worker assets.
+(cd "$ROOT_DIR" && npm run build -- --base=/__pp_offline/ --outDir "$CONTENTS_DIR/Resources/offline" --emptyOutDir)
+test -s "$CONTENTS_DIR/Resources/offline/index.html"
+grep -q '/__pp_offline/assets/' "$CONTENTS_DIR/Resources/offline/index.html"
 
 build_architecture() {
   architecture=$1

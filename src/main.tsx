@@ -5,6 +5,8 @@ import { ProPresenterSessionProvider, activePlaylistThumbnailUrl, genericPresent
 import './styles.css';
 
 const settingsKey = 'propresenter-remote:connection';
+const bundledFrontend = import.meta.env.BASE_URL === '/__pp_offline/';
+function BundledNotice() { return bundledFrontend ? <div className="offline-notice" role="status">내장 오프라인 UI · ProPresenter 로컬 연결 모드 <a href={location.pathname}>최신 웹 UI 다시 확인</a></div> : null; }
 const stored = (key: string): string | null => { try { return window.localStorage.getItem(key); } catch { return null; } };
 const store = (key: string, value: string) => { try { window.localStorage.setItem(key, value); } catch { /* persistence is optional */ } };
 export type Settings = { host: string; port: number }; type Source = 'library' | 'playlist'; type RemoteMode = 'text' | 'preview' | 'auto';
@@ -248,5 +250,5 @@ export function App() {
   if (supported === null) return null;
   if (!supported) return <UnsupportedBrowser />;
   if (!settings) return <Panel title="연결 설정"><ConnectionForm onConnect={connect} /></Panel>;
-  return <><SessionApp settings={settings} native={native} connection={() => { if (!native) setModal(true); }} />{modal && !native && <Panel modal title="연결 정보" onClose={() => setModal(false)}><ConnectionForm initial={settings} onConnect={connect} onCancel={() => setModal(false)} /></Panel>}</>;
+  return <><BundledNotice /><SessionApp settings={settings} native={native} connection={() => { if (!native) setModal(true); }} />{modal && !native && <Panel modal title="연결 정보" onClose={() => setModal(false)}><ConnectionForm initial={settings} onConnect={connect} onCancel={() => setModal(false)} /></Panel>}</>;
 }

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"io/fs"
 	"crypto/subtle"
 	"fmt"
 	"io"
@@ -33,6 +34,7 @@ type handler struct {
 	worker       http.Handler
 	propresenter http.Handler
 	apiToken     string
+	fallback     fs.FS
 }
 
 // NewHandler creates the local reverse proxy for the Worker UI and
@@ -50,6 +52,11 @@ func NewHandler(workerURL, propresenterURL string, client *http.Client) http.Han
 // API uses GET for output-changing operations. The token is bootstrapped by
 // the HTML response as an HttpOnly same-origin cookie.
 func NewHandlerWithToken(workerURL, propresenterURL string, client *http.Client, apiToken string) http.Handler {
+	return NewHandlerWithFallback(workerURL, propresenterURL, client, apiToken, nil)
+}
+
+// NewHandlerWithFallback optionally serves a version-isolated bundled UI when the Worker cannot supply a navigation document.
+func NewHandlerWithFallback(workerURL, propresenterURL string, client *http.Client, apiToken string, fallback fs.FS) http.Handler {
 	workerTarget, err := parseUpstreamURL(workerURL)
 	if err != nil {
 		return configurationErrorHandler{label: "worker", err: err}
@@ -64,6 +71,7 @@ func NewHandlerWithToken(workerURL, propresenterURL string, client *http.Client,
 		worker:       newReverseProxy(workerTarget, client, false, apiToken),
 		propresenter: newReverseProxy(propresenterTarget, client, true, apiToken),
 		apiToken:     apiToken,
+		fallback:     fallback,
 	}
 }
 
@@ -386,6 +394,30 @@ func (proxy *handler) ServeHTTP(responseWriter http.ResponseWriter, request *htt
 		return
 	}
 
+	// Authentication applies to both bundled assets and navigation, just as
+	// it does to Worker assets. Never fall back on a ProPresenter API error.
+	if !isAPI && proxy.fallback != nil {
+		if strings.HasPrefix(request.URL.Path, offlinePrefix) {
+			proxy.serveOfflineAsset(responseWriter, request)
+			return
+		}
+		if isNavigation(request.URL.Path) {
+			if request.URL.Query().Get("offline") == "1" {
+				proxy.serveOfflineIndex(responseWriter, request)
+				return
+			}
+			// Suppress an upstream error response before committing its headers.
+			// Successful Worker HTML remains the primary, automatically updated UI.
+			writer := &navigationWriter{ResponseWriter: responseWriter}
+			ctx, cancel := context.WithTimeout(request.Context(), 5*time.Second)
+			defer cancel()
+			proxy.worker.ServeHTTP(writer, request.WithContext(ctx))
+			if writer.failed {
+				proxy.serveOfflineIndex(responseWriter, request)
+			}
+			return
+		}
+	}
 	var upstream http.Handler
 	if isAPI {
 		upstream = proxy.propresenter
