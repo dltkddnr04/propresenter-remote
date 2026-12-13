@@ -1,0 +1,45 @@
+name: Security and API drift
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm audit --audit-level=high
+  openapi-drift:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Compare upstream without changing the repository
+        run: |
+          node tools/openapi/update.mjs
+          if ! git diff --quiet -- openapi/propresenter.openapi.json; then
+            echo '::warning::Official OpenAPI changed. Review the diff before updating vendor types.'
+            git diff --stat -- openapi/propresenter.openapi.json
+            git diff -- openapi/propresenter.openapi.json > openapi-drift.patch
+          else
+            echo 'No upstream drift.' > openapi-drift.patch
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openapi-drift
+          path: openapi-drift.patch

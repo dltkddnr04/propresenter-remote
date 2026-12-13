@@ -459,8 +459,11 @@ export function apiBase(settings: ConnectionSettings): string {
 /** Normalize the user-facing host field without accepting a second arbitrary URL. */
 export function connectionUrl(settings: ConnectionSettings): string {
   const rawHost = settings.host.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  if (!rawHost || /[\s/?#@\\]/.test(rawHost) || !Number.isInteger(settings.port) || settings.port < 1 || settings.port > 65535) throw new Error('올바른 호스트와 포트를 입력해 주세요.');
   const host = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
-  return `http://${host}:${settings.port}`;
+  const parsed = new URL(`http://${host}:${settings.port}`);
+  if (!parsed.hostname || parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) throw new Error('올바른 호스트와 포트를 입력해 주세요.');
+  return `http://${parsed.hostname}:${settings.port}`;
 }
 
 /** Transport-only client. Domain normalization belongs in propresenter.ts. */
@@ -491,7 +494,7 @@ export class ProPresenterClient {
         if (controller.signal.aborted) throw abortError();
         return this.fetcher.call(globalThis, `${this.base}${path}`, {
         cache: 'no-store',
-        headers: { Accept: 'application/json' },
+        headers: { Accept: 'application/json', ...(this.base === '' && !path.includes('?') ? { 'X-ProPresenter-Command': '1' } : {}) },
         signal: controller.signal,
       }); });
       // A non-standard fetch receiver may ignore AbortController. Keep its

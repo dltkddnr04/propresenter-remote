@@ -26,6 +26,8 @@ jobs:
       - run: npm ci
       - run: npm run verify
       - run: npm run verify:go
+      - run: npx playwright install --with-deps chromium
+      - run: npm run e2e:hermetic
       - name: Record source revision
         run: printf '%s\n' "$GITHUB_SHA" > dist/build-revision.txt
       - uses: actions/upload-artifact@v4

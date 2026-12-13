@@ -215,6 +215,7 @@ func TestNewHandlerWithTokenProtectsAPIAndDoesNotForwardToken(t *testing.T) {
 	authorized := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "http://proxy.local/v1/trigger/next", nil)
 	request.AddCookie(&http.Cookie{Name: nativeTokenCookieName, Value: "random-session-token"})
+	request.Header.Set("X-ProPresenter-Command", "1")
 	handler.ServeHTTP(authorized, request)
 	if authorized.Code != http.StatusNoContent {
 		t.Fatalf("authorized status = %d, want %d", authorized.Code, http.StatusNoContent)
@@ -222,6 +223,35 @@ func TestNewHandlerWithTokenProtectsAPIAndDoesNotForwardToken(t *testing.T) {
 	if strings.Contains(forwardedCookie, nativeTokenCookieName) {
 		t.Fatalf("native token was forwarded upstream: %q", forwardedCookie)
 	}
+}
+
+func TestNativeAPIRejectsUnsafeRoutesAndCommandMethods(t *testing.T) {
+	calls := 0
+	transport := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		calls++
+		if request.Header.Get("X-ProPresenter-Command") != "" { t.Fatal("intent forwarded upstream") }
+		return response(request, http.StatusNoContent, nil, ""), nil
+	})
+	handler := NewHandlerWithToken("http://worker.local", "http://propresenter.local", &http.Client{Transport: transport}, "test-token")
+	cases := []struct{ method, path, site, intent string; status int }{
+		{"HEAD", "/v1/trigger/next", "same-origin", "1", 405},
+		{"GET", "/v1/trigger/next", "cross-site", "1", 403},
+		{"GET", "/v1/trigger/next", "", "", 403},
+		{"GET", "/v1/clear/all", "same-origin", "1", 404},
+		{"GET", "/v1/playlist/../0/trigger", "same-origin", "1", 404},
+		{"GET", "/v1/trigger/next", "same-origin", "1", 204},
+		{"GET", "/v1/presentation/active", "", "", 204},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(tc.method, "http://proxy.local"+tc.path, nil)
+		req.AddCookie(&http.Cookie{Name: nativeTokenCookieName, Value: "test-token"})
+		req.Header.Set("Sec-Fetch-Site", tc.site)
+		req.Header.Set("X-ProPresenter-Command", tc.intent)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != tc.status { t.Fatalf("%s %s: %d want %d", tc.method, tc.path, rec.Code, tc.status) }
+	}
+	if calls != 2 { t.Fatalf("unexpected forwarded calls: %d", calls) }
 }
 
 func TestAuthenticatedBootstrapStripsQueryAndReferrer(t *testing.T) {

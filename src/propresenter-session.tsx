@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import React, { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiBase, ProPresenterApiError, ProPresenterClient } from './propresenter-client';
 import {
@@ -83,6 +83,7 @@ function isTransientArrangementRead(error: unknown): boolean {
 
 function canonicalPlaylistItemMatches(state: CanonicalState | null | undefined, context: PlaylistItemContext): boolean {
   return Boolean(state
+    && state.identityCoherent !== false
     && state.playlistId === context.playlistId
     && state.playlistItemId === context.playlistItemId
     && state.playlistItemIndex === context.playlistItemIndex
@@ -141,12 +142,15 @@ export class ArrangementTransitionVerifier {
   private explicitUuidTransitionGeneration: number | null = null;
 
   get currentGeneration(): number { return this.generation; }
+  generationFor(state: CanonicalState | null): number {
+    return state && state.identityCoherent !== false && arrangementOutputKey(state) !== this.outputKey ? this.generation + 1 : this.generation;
+  }
 
   observe(state: CanonicalState | null): number {
     // `null` means canonical identity is currently unavailable, not that a
     // different output context was authoritatively observed. Preserve the last
     // known identity/evidence until a concrete snapshot arrives.
-    if (!state) return this.generation;
+    if (!state || state.identityCoherent === false) return this.generation;
     const key = arrangementOutputKey(state);
     const baseKey = arrangementOutputBaseKey(state);
     const baseChanged = baseKey !== this.outputBaseKey;
@@ -192,7 +196,7 @@ export class ArrangementTransitionVerifier {
     const generation = this.generation;
     const rejected = (count = 0): ArrangementVerification => ({ verified: false, count, transitionGeneration: generation });
     // A late response from an obsolete query must not reset a new candidate.
-    if (key !== this.outputKey || expectedGeneration !== generation) return rejected();
+    if (state.identityCoherent === false || key !== this.outputKey || expectedGeneration !== generation) return rejected();
     if (!allowed || !state.presentationId || responsePresentationId !== state.presentationId) {
       this.candidate = null;
       return rejected();
@@ -251,7 +255,7 @@ export class ArrangementTransitionVerifier {
 
   isVerified(state: CanonicalState, fingerprint: string, expectedGeneration: number): boolean {
     const key = arrangementOutputKey(state);
-    return expectedGeneration === this.generation
+    return state.identityCoherent !== false && expectedGeneration === this.generation
       && key === this.outputKey
       && this.lastVerified?.outputKey === key
       && this.lastVerified.generation === this.generation
@@ -338,6 +342,12 @@ export function resolveActiveCueIndex(_context: PlaylistItemContext, target: Pre
     const exact = slides.find((slide) => slide.cueIndex === target.cueIndex && slide.groupKey === target.groupKey && cueContentKey(slide) === targetContent);
     if (exact) return { status: 'matched', cueIndex: exact.cueIndex };
   }
+  if (target.groupFingerprint) {
+    if ((target.groupFingerprintMultiplicity ?? 1) !== 1) return { status: 'ambiguous' };
+    const matches = slides.filter((slide) => slide.groupFingerprint === target.groupFingerprint && slide.slideOffset === target.slideOffset && cueContentKey(slide) === targetContent);
+    if (matches.length === 1) return { status: 'matched', cueIndex: matches[0].cueIndex };
+    return { status: matches.length > 1 ? 'ambiguous' : 'not-found' };
+  }
   const contentMatches = slides.filter((slide) => cueContentKey(slide) === targetContent);
   const sameName = contentMatches.filter((slide) => slide.groupName === target.groupName);
   const candidates = sameName.length ? sameName : contentMatches;
@@ -375,7 +385,7 @@ export async function readSnapshot(client: ProPresenterClient, revision: number,
       return normalizeCanonicalState({ revision, position: verifiedPosition, activePlaylist: verifiedActivePlaylist, status, layers });
     }
     if (attempt === 1) {
-      return normalizeCanonicalState({ revision, position: verifiedPosition, activePlaylist: { presentation: null, announcements: null } as typeof activePlaylist, status: null, layers: null });
+      return normalizeCanonicalState({ revision, position: verifiedPosition, activePlaylist: { presentation: null, announcements: null } as typeof activePlaylist, status: null, layers: null, identityCoherent: false });
     }
   }
   throw new Error('Unreachable canonical snapshot state');
@@ -425,16 +435,17 @@ function SessionProviderInstance({ settings, children }: { settings: ConnectionS
     const timer = globalThis.setTimeout(() => setHealthTick((value) => value + 1), remaining + 10);
     return () => globalThis.clearTimeout(timer);
   }, [root.isError, root.data?.revision]);
-  const playlist = useQuery({ queryKey: ['propresenter-session-active-playlist', base, root.data?.playlistId], queryFn: ({ signal }) => client.playlist(root.data!.playlistId!, signal), enabled: Boolean(root.data?.playlistId), retry: 1, retryDelay: 250, refetchInterval: 2_000 });
+  const playlist = useQuery({ queryKey: ['propresenter-playlist-detail', base, root.data?.playlistId], queryFn: ({ signal }) => client.playlist(root.data!.playlistId!, signal), enabled: Boolean(root.data?.playlistId), retry: 1, retryDelay: 250, refetchInterval: 2_000 });
   const canonical = root.data ?? (accepted.current.base === base ? accepted.current.state : null);
   const state = useMemo(() => canonical ? enrichPlaylistContext(canonical, playlist.data ?? null) : null, [canonical, playlist.data]);
   const connection = connectionHealth(root, state, lastSuccessfulPollAt.current, Date.now(), statusDiagnostic.current);
   const latestState = useRef<CanonicalState | null>(null);
-  latestState.current = state;
-  const arrangementVerifierRef = useRef<{ base: string; verifier: ArrangementTransitionVerifier }>({ base, verifier: new ArrangementTransitionVerifier() });
-  if (arrangementVerifierRef.current.base !== base) arrangementVerifierRef.current = { base, verifier: new ArrangementTransitionVerifier() };
-  const arrangementVerifier = arrangementVerifierRef.current.verifier;
-  const arrangementGeneration = arrangementVerifier.observe(state);
+  const [arrangementVerifier] = useState(() => new ArrangementTransitionVerifier());
+  const arrangementGeneration = arrangementVerifier.generationFor(state);
+  useLayoutEffect(() => {
+    latestState.current = state;
+    arrangementVerifier.observe(state);
+  }, [state, arrangementVerifier]);
   const commandTail = useRef<Promise<void>>(Promise.resolve()); const commandReconciliation = useRef<Promise<void> | null>(null); const reconciliationQueued = useRef(false); const queuedCommands = useRef(0); const [pending, setPending] = useState(false); const [commandError, setCommandError] = useState<string | null>(null);
   const commands = useMemo<ProPresenterCommands>(() => {
     const scheduleReconciliation = (lifetime: AbortController) => {
@@ -565,6 +576,7 @@ function SessionProviderInstance({ settings, children }: { settings: ConnectionS
         || !arrangementVerifier.isVerified(currentCommandState, target.sourceArrangementFingerprint, target.sourceArrangementGeneration))) {
         throw commandFailure('현재 playlist arrangement snapshot이 전환 검증을 통과하지 않아 cue를 실행하지 않았습니다.', '/v1/presentation/active/{index}/trigger');
       }
+      if (alreadyActive && (await client.layerStatus(signal)).slide !== true) throw commandFailure('슬라이드 출력 상태가 변경되어 실행하지 않았습니다.', '/v1/presentation/active/{index}/trigger');
       let baseline: { fingerprint: string; presentationId: string | null } | null = null;
       if (!alreadyActive) {
         // Capture the arrangement before the playlist transition. This is the
@@ -572,6 +584,7 @@ function SessionProviderInstance({ settings, children }: { settings: ConnectionS
         // contain the same text as the requested cue.
         try {
           baseline = await readActiveArrangementBaseline(client, signal);
+          if (baseline.presentationId && currentCommandState?.presentationId && baseline.presentationId !== currentCommandState.presentationId) baseline = null;
         } catch {
           // A missing baseline is deliberately conservative: an ID-less
           // payload after activation will not be trusted without it.
@@ -598,7 +611,7 @@ function SessionProviderInstance({ settings, children }: { settings: ConnectionS
           const activeSlides = flattenSlides(activePresentation, 'active-arrangement');
           const activeId = presentationIdOf(activePresentation);
           const requiresArrangementEvidence = Boolean(
-            !alreadyActive && (baseline === null || baseline.presentationId === null || baseline.presentationId === context.presentationId),
+            !alreadyActive && (baseline === null || baseline.presentationId === null || baseline.presentationId === context.presentationId || currentCommandState?.presentationId === context.presentationId),
           );
           const alreadyActiveArrangementFingerprint = needsActiveArrangementEvidence
             ? target.sourceArrangementFingerprint ?? null
@@ -701,6 +714,7 @@ function SessionProviderInstance({ settings, children }: { settings: ConnectionS
       }
       if (cueIndex === null) throw commandFailure('선택한 cue를 현재 활성 arrangement에서 안전하게 식별할 수 없습니다.', '/v1/presentation/active/{index}/trigger');
       if (signal.aborted || Date.now() >= commandDeadline) throw commandFailure('명령 처리 시간이 초과되어 실행을 중단했습니다.', '/v1/presentation/active/{index}/trigger');
+      await assertPlaylistItem(context, signal);
       const finalPosition = await client.presentationPosition(signal);
       if (finalPosition.presentation_index?.presentation_id?.uuid !== context.presentationId) {
         throw commandFailure('cue 실행 직전에 현재 presentation이 변경되어 실행하지 않았습니다.', '/v1/presentation/active/{index}/trigger');
@@ -744,7 +758,7 @@ function SessionProviderInstance({ settings, children }: { settings: ConnectionS
         if (Date.now() >= commandDeadline) throw commandFailure('명령 처리 시간이 초과되어 현재 상태를 확인하지 못했습니다.', path);
         current = commandState(queryClient.getQueryData<CanonicalState>(sessionKey(base)), latestState.current);
       }
-      if (!current || Date.now() - current.observedAt > COMMAND_STATE_MAX_AGE_MS) throw commandFailure('현재 ProPresenter 상태가 오래되어 명령을 안전하게 실행할 수 없습니다.', path);
+      if (!current || current.identityCoherent === false || Date.now() - current.observedAt > COMMAND_STATE_MAX_AGE_MS) throw commandFailure('현재 ProPresenter 상태가 오래되어 명령을 안전하게 실행할 수 없습니다.', path);
       if (requireSlideOutput && current.outputLayers?.slide !== true) throw commandFailure('슬라이드 출력 상태를 확인하지 못해 명령을 실행하지 않았습니다.', path);
       return current;
     };
@@ -829,7 +843,7 @@ function SessionProviderInstance({ settings, children }: { settings: ConnectionS
 export function useProPresenterSession(): ProPresenterSession { const session = useContext(SessionContext); if (!session) throw new Error('ProPresenterSessionProvider가 필요합니다.'); return session; }
 
 export function usePlaylists() { const { base, client } = useProPresenterSession(); return useQuery({ queryKey: ['propresenter-playlists', base], queryFn: ({ signal }) => client.playlists(signal).then(normalizePlaylistTree), retry: 1, refetchInterval: 5_000 }); }
-export function usePlaylistItems(playlistId: string | null, enabled = true) { const { base, client } = useProPresenterSession(); return useQuery({ queryKey: ['propresenter-playlist-items', base, playlistId], queryFn: ({ signal }) => client.playlist(playlistId!, signal).then(normalizePlaylistItems), enabled: enabled && Boolean(playlistId), retry: 1, refetchInterval: enabled ? 5_000 : false }); }
+export function usePlaylistItems(playlistId: string | null, enabled = true) { const { base, client, state } = useProPresenterSession(); return useQuery({ queryKey: ['propresenter-playlist-detail', base, playlistId], queryFn: ({ signal }) => client.playlist(playlistId!, signal), select: normalizePlaylistItems, enabled: enabled && Boolean(playlistId), retry: 1, refetchInterval: enabled && playlistId !== state?.playlistId ? 5_000 : false }); }
 export function useLibraries() { const { base, client } = useProPresenterSession(); return useQuery({ queryKey: ['propresenter-libraries', base], queryFn: ({ signal }) => client.libraries(signal).then(normalizeLibraries), retry: 1, refetchInterval: 5_000 }); }
 export function useLibraryItems(libraryId: string | null, libraryName: string | null = null, enabled = true) { const { base, client } = useProPresenterSession(); const requestId = libraryName || libraryId; return useQuery({ queryKey: ['propresenter-library-items', base, libraryId, requestId], queryFn: ({ signal }) => client.library(requestId!, signal).then(normalizeLibraryItems).catch((error) => libraryName && libraryId && error instanceof ProPresenterApiError && error.status === 404 ? client.library(libraryId, signal).then(normalizeLibraryItems) : Promise.reject(error)), enabled: enabled && Boolean(requestId), retry: 1, refetchInterval: enabled ? 5_000 : false }); }
 

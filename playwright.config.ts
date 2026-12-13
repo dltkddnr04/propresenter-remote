@@ -5,6 +5,7 @@ const headless = process.env.PP_E2E_HEADLESS === '1';
 
 export default defineConfig({
   testDir: 'e2e',
+  testIgnore: ['**/hermetic/**'],
   outputDir: 'e2e-artifacts',
   timeout: 30_000,
   expect: { timeout: 12_000 },

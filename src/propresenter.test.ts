@@ -35,6 +35,7 @@ describe('official OpenAPI adapter', () => {
     expect(connectionUrl({ host: ' 172.30.1.51 ', port: 1025 })).toBe('http://172.30.1.51:1025');
     expect(connectionUrl({ host: 'https://propresenter.local/', port: 1025 })).toBe('http://propresenter.local:1025');
     expect(connectionUrl({ host: 'fe80::1', port: 1025 })).toBe('http://[fe80::1]:1025');
+    for (const host of ['example.com:1025', 'example.com/path', 'example.com?x=1', 'user@example.com']) expect(() => connectionUrl({ host, port: 1025 })).toThrow();
   });
   it('can address library commands by the non-deprecated library name', async () => {
     let requested = '';

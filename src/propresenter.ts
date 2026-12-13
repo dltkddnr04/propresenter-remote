@@ -37,6 +37,8 @@ export type PresentationContext = PlaylistItemContext | LibraryPresentationConte
 
 export type CanonicalState = {
   revision: number; observedAt: number;
+  /** False when the position/playlist reads crossed two transitions. */
+  identityCoherent?: boolean;
   playlistId: string | null; playlistName: string | null; playlistItemId: string | null; playlistItemIndex: PlaylistItemIndex | null;
   presentationId: string | null; presentationName: string | null; arrangementName: string | null;
   /** Pair is read only from /v1/presentation/slide_index. */ slideIndex: ArrangementCueIndex | null;
@@ -56,6 +58,8 @@ export type Slide = {
   cueUuid: string | null;
   /** Occurrence of this group name in the presentation, independent of its numeric position. */
   groupOccurrence: number;
+  groupFingerprint: string;
+  groupFingerprintMultiplicity: number;
   /** Zero-based position within the group. */
   slideOffset: number;
   /** Content fingerprints of immediate siblings, used only as reconciliation hints. */
@@ -72,6 +76,8 @@ export type PresentationCueTarget = Pick<Slide, 'cueIndex' | 'text' | 'notes' | 
   sourceArrangementGeneration?: number;
   /** Generic presentation snapshot for library-scoped commands. */
   sourcePresentationFingerprint?: string;
+  groupFingerprint?: string;
+  groupFingerprintMultiplicity?: number;
 };
 
 export function acceptCanonicalSnapshot(previous: CanonicalState | null, candidate: CanonicalState): CanonicalState {
@@ -86,11 +92,11 @@ function outputLayers(value: LayerStatusResponse | null): OutputLayers | null {
 }
 
 /** The position pair is transport-authoritative; no active-presentation ID is merged into it. */
-export function normalizeCanonicalState(input: { revision: number; position: PresentationPositionResponse; activePlaylist: PlaylistActiveResponse; status: SlideStatusResponse | null; layers?: LayerStatusResponse | null }): CanonicalState {
+export function normalizeCanonicalState(input: { revision: number; position: PresentationPositionResponse; activePlaylist: PlaylistActiveResponse; status: SlideStatusResponse | null; layers?: LayerStatusResponse | null; identityCoherent?: boolean }): CanonicalState {
   const position = input.position.presentation_index ?? null;
   const active = input.activePlaylist.presentation;
   return {
-    revision: input.revision, observedAt: Date.now(), playlistId: identifier(active?.playlist), playlistName: active?.playlist?.name ?? null,
+    revision: input.revision, observedAt: Date.now(), identityCoherent: input.identityCoherent !== false, playlistId: identifier(active?.playlist), playlistName: active?.playlist?.name ?? null,
     playlistItemId: identifier(active?.item), playlistItemIndex: asPlaylistItemIndex(active?.item?.index ?? -1),
     presentationId: position?.presentation_id?.uuid ?? null, presentationName: position?.presentation_id?.name ?? null,
     arrangementName: null, slideIndex: position ? asArrangementCueIndex(position.index) : null,
@@ -138,7 +144,7 @@ export function enrichPlaylistContext(state: CanonicalState, response: PlaylistR
   return { ...state, arrangementName: coherent?.arrangementName ?? null, playlistItem: coherent };
 }
 export function isCurrentContext(state: CanonicalState | null | undefined, context: PresentationContext | null | undefined): boolean {
-  if (!state || !context) return false;
+  if (!state || state.identityCoherent === false || !context) return false;
   if (context.source === 'active') return state.presentationId === context.presentationId;
   if (context.source !== 'playlist') return state.playlistId === null && state.playlistItemId === null && state.presentationId === context.presentationId;
   return state.playlistId === context.playlistId && state.playlistItemId === context.playlistItemId && state.playlistItemIndex === context.playlistItemIndex && state.presentationId === context.presentationId
@@ -194,6 +200,9 @@ export function flattenSlides(response: PresentationResponse | ActivePresentatio
     if (slide.id && typeof slide.id === 'object' && 'uuid' in slide.id && typeof slide.id.uuid === 'string' && slide.id.uuid) return slide.id.uuid;
     return null;
   };
+  const groupFingerprints = presentation.groups.map((group) => JSON.stringify([group.name, group.slides.map((slide) => [uuidOf(slide), cueContentKey(slide)])]));
+  const groupCounts = new Map<string, number>();
+  for (const fingerprint of groupFingerprints) groupCounts.set(fingerprint, (groupCounts.get(fingerprint) ?? 0) + 1);
   const groupOccurrences = new Map<string, number>();
   let cueIndex = 0;
   return presentation.groups.flatMap((group, groupNumber) => {
@@ -203,7 +212,7 @@ export function flattenSlides(response: PresentationResponse | ActivePresentatio
       cueIndex: (scope === 'active-arrangement' ? asArrangementCueIndex : asPresentationCueIndex)(cueIndex++)!,
       text: slide.text, notes: slide.notes, label: slide.label,
       groupName: group.name, groupKey: `${groupNumber}:${group.name}`, groupColor: normalizeGroupColor(group.color), groupIndex: groupNumber as PresentationGroupIndex,
-      cueUuid: uuidOf(slide), groupOccurrence, slideOffset,
+      cueUuid: uuidOf(slide), groupOccurrence, slideOffset, groupFingerprint: groupFingerprints[groupNumber], groupFingerprintMultiplicity: groupCounts.get(groupFingerprints[groupNumber]) ?? 0,
       previousCueKey: slideOffset > 0 ? cueContentKey(group.slides[slideOffset - 1]) : null,
       nextCueKey: slideOffset + 1 < group.slides.length ? cueContentKey(group.slides[slideOffset + 1]) : null,
       enabled: typeof slide.enabled === 'boolean' ? slide.enabled : null,
