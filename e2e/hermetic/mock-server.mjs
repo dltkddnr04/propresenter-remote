@@ -10,10 +10,10 @@ const slide = (text) => ({ enabled: true, color: null, text, notes: '', label: t
 const full = [{ name: 'Verse', color: null, slides: [slide('Verse')] }, { name: 'Chorus', color: null, slides: [slide('Chorus one'), slide('Chorus two')] }];
 const chorus = [full[1]];
 const item = (uuid, name, index, arrangement_name) => ({ id: id(uuid, name, index), type: 'presentation', presentation_info: { presentation_uuid: presentation.uuid, arrangement_name }, is_hidden: false, is_pco: false });
-let items, current, cue, stale, events;
+let items, current, cue, stale, events, failNextResponse;
 function reset() {
   items = [item('item-a', 'Full item', 0, 'Full'), item('item-b', 'Chorus item', 1, 'Chorus Only')];
-  current = 'item-a'; cue = 0; stale = 0; events = [];
+  current = 'item-a'; cue = 0; stale = 0; events = []; failNextResponse = false;
 }
 reset();
 const groups = () => current === 'item-a' ? full : chorus;
@@ -27,6 +27,7 @@ const server = createServer(async (req, res) => {
   const empty = (status = 204) => { res.writeHead(status); res.end(); };
   try {
     if (path === '/__test/reset' && req.method === 'POST') { reset(); return json({ ok: true }); }
+    if (path === '/__test/fail-next-response' && req.method === 'POST') { failNextResponse = true; return json({ ok: true }); }
     if (path === '/__test/move' && req.method === 'POST') {
       items = [items[0], { id: id('media-inserted', 'Inserted video', 1), type: 'media', is_hidden: false, is_pco: false }, item('item-b', 'Chorus item', 2, 'Chorus Only')];
       return json({ ok: true });
@@ -75,6 +76,7 @@ const server = createServer(async (req, res) => {
     if (path === '/v1/trigger/next' || path === '/v1/trigger/previous') {
       events.push({ path, target: current });
       cue = Math.max(0, Math.min(groups().flatMap((g) => g.slides).length - 1, cue + (path.endsWith('next') ? 1 : -1)));
+      if (failNextResponse) { failNextResponse = false; return empty(502); }
       return empty();
     }
     if (path.startsWith('/v1/')) return empty(404);

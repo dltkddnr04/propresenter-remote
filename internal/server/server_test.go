@@ -415,6 +415,9 @@ func TestBundledFrontendFallbackIsolatedAndAuthenticated(t *testing.T) {
 	if r := get("/__pp_offline/assets/../index.html", true); r.Code != 404 { t.Fatalf("traversal: %d", r.Code) }
 	if r := get("/?offline=1", true); r.Code != 200 || r.Header().Get("X-ProPresenter-Frontend") != "bundled" { t.Fatalf("manual fallback: %d", r.Code) }
 	if calls != before { t.Fatalf("local resources contacted upstream") }
+	fail = false
+	network = false
+	if r := get("/remote", true); r.Code != 200 || r.Body.String() != "online UI" || r.Header().Get("X-ProPresenter-Frontend") == "bundled" { t.Fatalf("online recovery: %d %s", r.Code, r.Body.String()) }
 	if r := get("/v1/status/layers", true); r.Code != 503 || r.Body.String() != "device error" { t.Fatalf("API fallback must never hide device failure: %d %s", r.Code, r.Body.String()) }
 }
 
@@ -452,6 +455,56 @@ func TestMutationDoesNotRetryAfterLostResponse(t *testing.T) {
 	if n := mutations.Load(); n != 1 { t.Fatalf("mutation replayed: %d", n) }
 	if w := request("/v1/trigger/next"); w.Code != 204 { t.Fatalf("new deliberate command = %d", w.Code) }
 	if n := mutations.Load(); n != 2 { t.Fatalf("new command count = %d", n) }
+}
+
+func TestNativeRejectsOverlappingMutationsButAllowsReads(t *testing.T) {
+	var mutations atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/v1/status/layers" {
+			return response(r, 200, nil, "{}"), nil
+		}
+		if mutations.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+		return response(r, 204, nil, ""), nil
+	})
+	h := NewHandlerWithToken("http://worker.local", "http://device.local", &http.Client{Transport: transport}, "token")
+	request := func(path, controller string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", "http://proxy.local"+path, nil)
+		r.Header.Set(nativeTokenHeader, "token")
+		r.RemoteAddr = controller
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- request("/v1/trigger/next", "192.0.2.1:1000") }()
+	select {
+	case <-started:
+	case <-time.After(time.Second): t.Fatal("first command did not start")
+	}
+	if w := request("/v1/trigger/previous", "192.0.2.2:1000"); w.Code != 409 {
+		t.Fatalf("overlapping command = %d, want 409", w.Code)
+	}
+	if w := request("/v1/status/layers", "192.0.2.2:1000"); w.Code != 200 {
+		t.Fatalf("read blocked = %d", w.Code)
+	}
+	if n := mutations.Load(); n != 1 { t.Fatalf("overlapping mutation dispatched: %d", n) }
+	// Release the first command without closing the channel twice.
+	release <- struct{}{}
+	select {
+	case w := <-done:
+		if w.Code != 204 { t.Fatalf("first command = %d", w.Code) }
+	case <-time.After(time.Second): t.Fatal("first command did not finish")
+	}
+	if w := request("/v1/trigger/previous", "192.0.2.2:1000"); w.Code != 204 {
+		t.Fatalf("fresh deliberate command = %d", w.Code)
+	}
+	if n := mutations.Load(); n != 2 { t.Fatalf("mutation count = %d", n) }
 }
 
 func TestBrokenNavigationUsesBundledIndex(t *testing.T) {

@@ -55,3 +55,26 @@ test('Controller and Remote reconcile two sequential transport commands', async 
     { path: '/v1/trigger/previous', target: 'item-a' },
   ]);
 });
+
+test('unknown execution blocks the remote until explicit operator acknowledgement', async ({ page, request }) => {
+  await page.goto('/remote');
+  await expect(page.locator('.remote-status')).toContainText('연결됨');
+  const next = page.locator('.remote-control.next');
+  const previous = page.locator('.remote-control.previous');
+  const read = async () => (await request.get('/__test/state')).json();
+  expect((await request.post('/__test/fail-next-response')).ok()).toBeTruthy();
+  await next.click();
+  await expect(page.getByRole('alert')).toContainText('실행 여부 불명');
+  await expect(next).toBeDisabled();
+  await expect(previous).toBeDisabled();
+  await expect(page.locator('.remote-app')).toHaveAttribute('data-slide-index', '1');
+  expect((await read()).events).toEqual([{ path: '/v1/trigger/next', target: 'item-a' }]);
+  await page.getByRole('button', { name: '현재 출력 확인 후 조작 재개' }).click();
+  await expect(previous).toBeEnabled();
+  await previous.click();
+  await expect(page.locator('.remote-app')).toHaveAttribute('data-slide-index', '0');
+  expect((await read()).events).toEqual([
+    { path: '/v1/trigger/next', target: 'item-a' },
+    { path: '/v1/trigger/previous', target: 'item-a' },
+  ]);
+});
