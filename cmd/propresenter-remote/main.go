@@ -125,7 +125,7 @@ func runForOS(args []string, goos string, open func(string) error) error {
 	childConfig := backendConfig{WorkerURL: config.workerURL, ProPresenterURL: config.propresenterURL, Token: apiToken}
 	supervisorCtx, cancelSupervisor := context.WithCancel(context.Background())
 	defer cancelSupervisor()
-	supervisor := &backendSupervisor{router: router, config: childConfig}
+	supervisor := &backendSupervisor{router: router, config: childConfig, fallback: localHandler}
 	defer supervisor.close()
 	if exe, exeErr := os.Executable(); exeErr == nil {
 		ctx, cancel := context.WithTimeout(supervisorCtx, 3*time.Second)
