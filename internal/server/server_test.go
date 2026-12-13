@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"sync/atomic"
+	"time"
 	"testing/fstest"
 )
 
@@ -414,4 +416,63 @@ func TestBundledFrontendFallbackIsolatedAndAuthenticated(t *testing.T) {
 	if r := get("/?offline=1", true); r.Code != 200 || r.Header().Get("X-ProPresenter-Frontend") != "bundled" { t.Fatalf("manual fallback: %d", r.Code) }
 	if calls != before { t.Fatalf("local resources contacted upstream") }
 	if r := get("/v1/status/layers", true); r.Code != 503 || r.Body.String() != "device error" { t.Fatalf("API fallback must never hide device failure: %d %s", r.Code, r.Body.String()) }
+}
+
+// Regression: an upstream that has executed a GET but loses its response must
+// receive one mutation, not an automatic replay on a new connection.
+func TestMutationDoesNotRetryAfterLostResponse(t *testing.T) {
+	var mutations atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/status/layers" { w.Write([]byte("{}")); return }
+		if r.URL.Path != "/v1/trigger/next" { t.Errorf("unexpected path %s", r.URL.Path); w.WriteHeader(404); return }
+		n := mutations.Add(1)
+		if n == 1 {
+			h, ok := w.(http.Hijacker)
+			if !ok { t.Error("missing hijacker"); return }
+			conn, _, err := h.Hijack()
+			if err != nil { t.Error(err); return }
+			conn.Close()
+			return
+		}
+		w.WriteHeader(204)
+	}))
+	defer upstream.Close()
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	defer transport.CloseIdleConnections()
+	handler := NewHandlerWithToken(upstream.URL, upstream.URL, &http.Client{Transport: transport, Timeout: time.Second}, "test-token")
+	request := func(path string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", "http://local"+path, nil)
+		r.Header.Set(nativeTokenHeader, "test-token")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+	if w := request("/v1/status/layers"); w.Code != 200 { t.Fatalf("warm read = %d", w.Code) }
+	if w := request("/v1/trigger/next"); w.Code != 502 { t.Fatalf("lost response = %d want 502", w.Code) }
+	if n := mutations.Load(); n != 1 { t.Fatalf("mutation replayed: %d", n) }
+	if w := request("/v1/trigger/next"); w.Code != 204 { t.Fatalf("new deliberate command = %d", w.Code) }
+	if n := mutations.Load(); n != 2 { t.Fatalf("new command count = %d", n) }
+}
+
+func TestBrokenNavigationUsesBundledIndex(t *testing.T) {
+	for _, tc := range []struct{ status int; contentType, body, length string }{
+		{404, "text/html", "not found", ""},
+		{200, "text/plain", "not html", ""},
+		{200, "text/html", "", ""},
+		{200, "text/html", "truncated", "100"},
+	} {
+		t.Run(tc.contentType+tc.body, func(t *testing.T) {
+			tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				h := http.Header{"Content-Type": {tc.contentType}}
+				if tc.length != "" { h.Set("Content-Length", tc.length) }
+				return response(r, tc.status, h, tc.body), nil
+			})
+			handler := NewHandlerWithFallback("http://worker.local", "http://device.local", &http.Client{Transport: tr}, "token", fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("<html>bundled</html>")}})
+			r := httptest.NewRequest("GET", "http://proxy.local/", nil)
+			r.Header.Set(nativeTokenHeader, "token")
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			if w.Code != 200 || w.Body.String() != "<html>bundled</html>" { t.Fatalf("fallback: %d %s", w.Code, w.Body.String()) }
+		})
+	}
 }

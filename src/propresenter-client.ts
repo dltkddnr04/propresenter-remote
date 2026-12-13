@@ -176,7 +176,7 @@ function canonicalLibraryResponse(value: JsonObject): LibraryResponse | null {
 function isActiveLayer(value: unknown): boolean {
   if (!isObject(value) || !has(value, 'playlist') || !has(value, 'item')) return false;
   if (value.playlist !== null && !isIdentifier(value.playlist)) return false;
-  return value.item === null || isIdentifier(value.item);
+  return value.item === null || (isIdentifier(value.item) && Number.isSafeInteger(value.item.index) && value.item.index >= 0);
 }
 
 function isActivePlaylistResponse(value: unknown): value is PlaylistActiveResponse {

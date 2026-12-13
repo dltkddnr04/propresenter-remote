@@ -164,7 +164,7 @@ export function activeGroupKey(slides: Slide[], cueIndex: ArrangementCueIndex | 
 
 /** Content-only cue key. It is a fallback signal, never an assumed UUID. */
 export function cueContentKey(target: Pick<Slide, 'text' | 'notes' | 'label'>): string {
-  return [target.text, target.notes, target.label].map((value) => value.replace(/\s+/g, ' ').trim()).join('\u001f');
+  return JSON.stringify([target.text, target.notes, target.label]);
 }
 
 /**
@@ -175,6 +175,8 @@ export function cueContentKey(target: Pick<Slide, 'text' | 'notes' | 'label'>): 
 export function arrangementFingerprint(slides: readonly Slide[]): string {
   return JSON.stringify(slides.map((slide) => [
     slide.cueUuid,
+    slide.groupIndex,
+    slide.enabled,
     slide.groupName,
     slide.groupOccurrence,
     slide.slideOffset,

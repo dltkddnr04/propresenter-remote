@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"io/fs"
 	"crypto/subtle"
 	"fmt"
@@ -114,6 +115,9 @@ func newReverseProxy(target *url.URL, client *http.Client, isProPresenter bool, 
 			}
 
 			incomingPath := request.URL.EscapedPath()
+			if _, command := apiRoute(incomingPath); isProPresenter && command {
+				*request = *request.WithContext(context.WithValue(request.Context(), commandTransportKey{}, true))
+			}
 			if incomingPath == "" {
 				incomingPath = "/"
 			}
@@ -138,7 +142,7 @@ func newReverseProxy(target *url.URL, client *http.Client, isProPresenter bool, 
 			request.URL = &upstreamURL
 			request.Host = target.Host
 		},
-		Transport: proxyTransport(client),
+		Transport: proxyTransport(client, isProPresenter),
 		ErrorHandler: func(responseWriter http.ResponseWriter, _ *http.Request, err error) {
 			label := "worker"
 			if isProPresenter {
@@ -171,18 +175,31 @@ func newReverseProxy(target *url.URL, client *http.Client, isProPresenter bool, 
 	return proxy
 }
 
-func proxyTransport(client *http.Client) http.RoundTripper {
-	if client == nil {
-		return http.DefaultTransport
-	}
+// Mutating GETs are not idempotent. A dedicated transport that never reuses a
+// connection prevents net/http's retry of GETs after a reused connection fails.
+// Disable HTTP/2 as well: stream-level retry semantics are not a command contract.
+type commandTransportKey struct{}
+type splitTransport struct {
+	read, command http.RoundTripper
+}
+func (t splitTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if mutation, _ := r.Context().Value(commandTransportKey{}).(bool); mutation { return t.command.RoundTrip(r) }
+	return t.read.RoundTrip(r)
+}
 
-	transport := client.Transport
-	if transport == nil {
-		transport = http.DefaultTransport
+func proxyTransport(client *http.Client, isProPresenter bool) http.RoundTripper {
+	var transport http.RoundTripper = http.DefaultTransport
+	if client != nil && client.Transport != nil { transport = client.Transport }
+	if isProPresenter {
+		if standard, ok := transport.(*http.Transport); ok {
+			command := standard.Clone()
+			command.DisableKeepAlives = true
+			command.ForceAttemptHTTP2 = false
+			command.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+			transport = splitTransport{read: standard, command: command}
+		}
 	}
-	if client.Timeout <= 0 {
-		return transport
-	}
+	if client == nil || client.Timeout <= 0 { return transport }
 	return timeoutTransport{base: transport, timeout: client.Timeout}
 }
 
@@ -408,13 +425,15 @@ func (proxy *handler) ServeHTTP(responseWriter http.ResponseWriter, request *htt
 			}
 			// Suppress an upstream error response before committing its headers.
 			// Successful Worker HTML remains the primary, automatically updated UI.
-			writer := &navigationWriter{ResponseWriter: responseWriter}
+			writer := &navigationWriter{header: make(http.Header)}
 			ctx, cancel := context.WithTimeout(request.Context(), 5*time.Second)
 			defer cancel()
-			proxy.worker.ServeHTTP(writer, request.WithContext(ctx))
-			if writer.failed {
+			navigation := request.Clone(ctx)
+			for _, name := range []string{"If-None-Match", "If-Modified-Since", "Range", "If-Range"} { navigation.Header.Del(name) }
+			captureNavigation(proxy.worker, navigation, writer)
+			if ctx.Err() != nil || !writer.complete(request.Method) {
 				proxy.serveOfflineIndex(responseWriter, request)
-			}
+			} else { writer.deliver(responseWriter, request.Method) }
 			return
 		}
 	}
