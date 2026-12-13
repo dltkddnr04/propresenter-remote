@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -36,6 +37,7 @@ type handler struct {
 	propresenter http.Handler
 	apiToken     string
 	fallback     fs.FS
+	commandInFlight atomic.Bool
 }
 
 // NewHandler creates the local reverse proxy for the Worker UI and
@@ -389,6 +391,15 @@ func (proxy *handler) ServeHTTP(responseWriter http.ResponseWriter, request *htt
 			if command {
 				if request.Method != http.MethodGet { http.Error(responseWriter, "method not allowed", http.StatusMethodNotAllowed); return }
 				if !commandIntent(request, proxy.apiToken) { http.Error(responseWriter, "command intent required", http.StatusForbidden); return }
+			// Do not queue another device's mutation behind an in-flight request:
+			// its target may no longer match by the time the request is dispatched.
+			// Reads remain available for monitoring and reconciliation.
+			if !proxy.commandInFlight.CompareAndSwap(false, true) {
+				responseWriter.Header().Set("Cache-Control", "no-store")
+				http.Error(responseWriter, "another command is in progress; inspect output and retry deliberately", http.StatusConflict)
+				return
+			}
+			defer proxy.commandInFlight.Store(false)
 			}
 		}
 	} else if proxy.apiToken != "" && (!hasNativeToken(request, proxy.apiToken) || request.URL.Query().Has(nativeBootstrapParam)) {
