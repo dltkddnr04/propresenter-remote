@@ -70,6 +70,7 @@ type backendProcess struct {
 	cmd *exec.Cmd
 	done chan struct{}
 	dir string
+	stagedDir string
 	once sync.Once
 }
 
@@ -132,6 +133,7 @@ func (p *backendProcess) close() {
 		}
 		if p.transport != nil { p.transport.CloseIdleConnections() }
 		_ = os.RemoveAll(p.dir)
+		if p.stagedDir != "" { _ = os.RemoveAll(p.stagedDir) }
 	})
 }
 
