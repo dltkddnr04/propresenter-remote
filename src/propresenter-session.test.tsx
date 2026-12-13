@@ -28,6 +28,32 @@ function snapshotClient(positions: unknown[]) {
 }
 
 describe('canonical snapshot transitions', () => {
+  it('recovers the same verified context after authoritative clear and rejects a known other arrangement', () => {
+    const state = (item: string | null, arrangement: string | null) => ({
+      playlistId: item ? 'playlist' : null, playlistItemId: item, playlistItemIndex: item ? asPlaylistItemIndex(item === 'a' ? 0 : item === 'b' ? 1 : 2) : null,
+      presentationId: item ? 'x' : null, arrangementName: arrangement,
+    } as unknown as import('./propresenter').CanonicalState);
+    const verifier = new ArrangementTransitionVerifier();
+    const a = state('a', 'Full');
+    const b = state('b', 'Chorus');
+    const c = state('c', 'Verse');
+    let gen = verifier.observe(a);
+    verifier.verify(a, 'x', 'full', gen, true);
+    expect(verifier.verify(a, 'x', 'full', gen, true).verified).toBe(true);
+    verifier.observe(state(null, null));
+    gen = verifier.observe(a);
+    verifier.verify(a, 'x', 'full', gen, true);
+    expect(verifier.verify(a, 'x', 'full', gen, true).verified).toBe(true);
+    gen = verifier.observe(b);
+    verifier.verify(b, 'x', 'chorus', gen, true);
+    expect(verifier.verify(b, 'x', 'chorus', gen, true).verified).toBe(true);
+    gen = verifier.observe(c);
+    for (let i = 0; i < 5; i++) expect(verifier.verify(c, 'x', 'full', gen, true).verified).toBe(false);
+    verifier.verify(c, 'x', 'verse', gen, true);
+    expect(verifier.verify(c, 'x', 'verse', gen, true).verified).toBe(true);
+    expect(verifier.verify(c, 'x', 'full', gen, true).verified).toBe(false);
+    expect(verifier.isVerified(c, 'verse', gen)).toBe(false);
+  });
   it('requires a changed stable arrangement after a same-UUID item transition', () => {
     const makeState = (itemId: string, presentationId = 'presentation-x', arrangementName = 'Full') => ({
       playlistId: 'playlist-a', playlistItemId: itemId, playlistItemIndex: asPlaylistItemIndex(itemId === 'item-a' ? 0 : 1),
@@ -190,6 +216,43 @@ describe('shared command service', () => {
     queryClient?.clear(); queryClient = null;
     container?.remove(); container = null;
     vi.unstubAllGlobals(); vi.restoreAllMocks();
+  });
+
+  it('discards queued commands after an uncertain response until explicitly acknowledged', async () => {
+    let writes = 0;
+    let fail: (() => void) | null = null;
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname;
+      if (path === '/v1/trigger/next') {
+        writes++;
+        if (writes === 1) return new Promise<Response>((_, reject) => { fail = () => reject(new TypeError('lost response')); });
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      if (path === '/v1/presentation/slide_index') return Promise.resolve(response({ presentation_index: { presentation_id: id('presentation-a'), index: 0 } }));
+      if (path === '/v1/playlist/active') return Promise.resolve(response(emptyActive));
+      if (path === '/v1/status/slide') return Promise.resolve(response({ current: null, next: null }));
+      if (path === '/v1/status/layers') return Promise.resolve(response(layers));
+      throw new Error('unexpected ' + path);
+    }));
+    let session: ProPresenterSession | null = null;
+    function Probe() { session = useProPresenterSession(); return <span>{session.connection.status}</span>; }
+    container = document.createElement('div'); document.body.append(container);
+    queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, refetchInterval: false } } });
+    root = createRoot(container);
+    await act(async () => root?.render(<QueryClientProvider client={queryClient}><ProPresenterSessionProvider settings={{ host: 'device.local', port: 1025 }}><Probe /></ProPresenterSessionProvider></QueryClientProvider>));
+    await vi.waitFor(() => expect(session?.connection.status).toBe('connected'));
+    const first = expect(session!.commands.next()).rejects.toMatchObject({ outcome: 'unknown' });
+    const second = expect(session!.commands.next()).rejects.toMatchObject({ kind: 'command' });
+    await vi.waitFor(() => expect(fail).not.toBeNull());
+    fail!();
+    await first; await second;
+    expect(writes).toBe(1);
+    await vi.waitFor(() => expect(session?.commands.blocked).toBe(true));
+    expect(session!.commands.error).toContain('실행 여부 불명');
+    await expect(session!.commands.next()).rejects.toMatchObject({ kind: 'command' });
+    await act(async () => session!.commands.clearError());
+    await expect(session!.commands.next()).resolves.toBeUndefined();
+    expect(writes).toBe(2);
   });
 
   it('serializes rapid next commands instead of silently dropping the second input', async () => {
@@ -777,6 +840,7 @@ describe('shared command service', () => {
     await expect(session!.commands.triggerPlaylistCue(context, cueTarget(0, 'Target', '1'))).rejects.toMatchObject({ kind: 'command', outcome: 'partial' });
     expect(calls).not.toContain('/v1/presentation/active/0/trigger');
     await vi.waitFor(() => expect(session?.commands.pending).toBe(false));
+    await act(async () => session!.commands.clearError());
     await expect(session!.commands.next()).resolves.toBeUndefined();
     expect(session?.commands.pending).toBe(false);
   }, 10_000);
@@ -815,6 +879,7 @@ describe('shared command service', () => {
     await expect(session!.commands.triggerPlaylistCue(context, target)).rejects.toMatchObject({ kind: 'http', path: '/v1/playlist/playlist-a/2/trigger', outcome: 'unknown' });
     await vi.waitFor(() => expect(session?.commands.pending).toBe(false));
     await vi.waitFor(() => expect(session?.commands.error).toContain('503'));
+    await act(async () => session!.commands.clearError());
     await expect(session!.commands.next()).resolves.toBeUndefined();
     expect(calls).toContain('/v1/trigger/next');
     expect(session?.commands.pending).toBe(false);
@@ -847,6 +912,7 @@ describe('shared command service', () => {
     await expect(session!.commands.triggerPlaylistCue(context, target)).rejects.toMatchObject({ kind: 'command' });
     await vi.waitFor(() => expect(session?.commands.pending).toBe(false));
     expect(calls).not.toContain('/v1/playlist/active/presentation/0/trigger');
+    await act(async () => session!.commands.clearError());
     await expect(session!.commands.next()).resolves.toBeUndefined();
     expect(session?.commands.pending).toBe(false);
   }, 10_000);

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"io/fs"
 	"crypto/subtle"
 	"fmt"
@@ -114,6 +115,9 @@ func newReverseProxy(target *url.URL, client *http.Client, isProPresenter bool, 
 			}
 
 			incomingPath := request.URL.EscapedPath()
+			if _, command := apiRoute(incomingPath); isProPresenter && command {
+				request.Close = true
+			}
 			if incomingPath == "" {
 				incomingPath = "/"
 			}
@@ -138,7 +142,7 @@ func newReverseProxy(target *url.URL, client *http.Client, isProPresenter bool, 
 			request.URL = &upstreamURL
 			request.Host = target.Host
 		},
-		Transport: proxyTransport(client),
+		Transport: proxyTransport(client, isProPresenter),
 		ErrorHandler: func(responseWriter http.ResponseWriter, _ *http.Request, err error) {
 			label := "worker"
 			if isProPresenter {
@@ -171,18 +175,30 @@ func newReverseProxy(target *url.URL, client *http.Client, isProPresenter bool, 
 	return proxy
 }
 
-func proxyTransport(client *http.Client) http.RoundTripper {
-	if client == nil {
-		return http.DefaultTransport
-	}
+// Mutating GETs are not idempotent. A dedicated transport that never reuses a
+// connection prevents net/http's retry of GETs after a reused connection fails.
+// Disable HTTP/2 as well: stream-level retry semantics are not a command contract.
+type splitTransport struct {
+	read, command http.RoundTripper
+}
+func (t splitTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Close { return t.command.RoundTrip(r) }
+	return t.read.RoundTrip(r)
+}
 
-	transport := client.Transport
-	if transport == nil {
-		transport = http.DefaultTransport
+func proxyTransport(client *http.Client, isProPresenter bool) http.RoundTripper {
+	var transport http.RoundTripper = http.DefaultTransport
+	if client != nil && client.Transport != nil { transport = client.Transport }
+	if isProPresenter {
+		if standard, ok := transport.(*http.Transport); ok {
+			command := standard.Clone()
+			command.DisableKeepAlives = true
+			command.ForceAttemptHTTP2 = false
+			command.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+			transport = splitTransport{read: standard, command: command}
+		}
 	}
-	if client.Timeout <= 0 {
-		return transport
-	}
+	if client == nil || client.Timeout <= 0 { return transport }
 	return timeoutTransport{base: transport, timeout: client.Timeout}
 }
 
