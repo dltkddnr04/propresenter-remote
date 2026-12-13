@@ -121,7 +121,7 @@ func runForOS(args []string, goos string, open func(string) error) error {
 		return fmt.Errorf("create native proxy session token: %w", err)
 	}
 	localHandler := server.NewHandlerWithFallback(config.workerURL, config.propresenterURL, &http.Client{Timeout: outboundHTTPTimeout}, apiToken, bundledFrontend())
-	router := &stableBackend{handler: localHandler}
+	router := &stableBackend{handler: localHandler, assets: offlineAssetRoutes(bundledFrontend(),localHandler)}
 	childConfig := backendConfig{WorkerURL: config.workerURL, ProPresenterURL: config.propresenterURL, Token: apiToken}
 	supervisorCtx, cancelSupervisor := context.WithCancel(context.Background())
 	defer cancelSupervisor()
