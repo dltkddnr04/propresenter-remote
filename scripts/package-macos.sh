@@ -31,6 +31,15 @@ mkdir -p "$MACOS_DIR" "$(dirname -- "$ARM64_BINARY")" "$(dirname -- "$AMD64_BINA
 test -s "$CONTENTS_DIR/Resources/offline/index.html"
 grep -q '/__pp_offline/assets/' "$CONTENTS_DIR/Resources/offline/index.html"
 
+VERSION=${PP_BUILD_VERSION:-$(sed -n 's/^[[:space:]]*"version": "\([^"]*\)",*$/\1/p' "$ROOT_DIR/package.json" | head -n 1)}
+case "$VERSION" in
+  ''|*[!0-9.]*) echo "error: build version must be numeric dotted version" >&2; exit 1 ;;
+esac
+UPDATE_KEY=${PP_UPDATE_PUBLIC_KEY:-}
+case "$UPDATE_KEY" in
+  *[!A-Za-z0-9+/=]*) echo "error: updater public key must be base64" >&2; exit 1 ;;
+esac
+
 build_architecture() {
   architecture=$1
   output=$2
@@ -38,7 +47,7 @@ build_architecture() {
   printf 'Building darwin/%s...\n' "$architecture"
   if ! (
     cd "$ROOT_DIR"
-    CGO_ENABLED=1 GOOS=darwin GOARCH="$architecture" go build -o "$output" ./cmd/propresenter-remote
+    CGO_ENABLED=1 GOOS=darwin GOARCH="$architecture" go build -ldflags "-X main.buildVersion=$VERSION -X main.updatePublicKey=$UPDATE_KEY" -o "$output" ./cmd/propresenter-remote
   ); then
     echo "error: failed to build darwin/$architecture." >&2
     exit 1
@@ -83,10 +92,6 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-VERSION=${PP_BUILD_VERSION:-$(sed -n 's/^[[:space:]]*"version": "\([^"]*\)",*$/\1/p' "$ROOT_DIR/package.json" | head -n 1)}
-case "$VERSION" in
-  ''|*[!0-9.]*) echo "error: build version must be numeric dotted version" >&2; exit 1 ;;
-esac
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$CONTENTS_DIR/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$CONTENTS_DIR/Info.plist"
 

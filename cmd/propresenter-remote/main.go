@@ -50,6 +50,13 @@ var openBrowser = func(target string) error {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--internal-backend" {
+		if err := runBackend(os.Stdin); err != nil {
+			log.Print("native backend failed")
+			os.Exit(1)
+		}
+		return
+	}
 	// AppKit requires the status item to be created on the process's original
 	// macOS main thread. Lock it before the HTTP server creates goroutines.
 	runtime.LockOSThread()
@@ -113,9 +120,20 @@ func runForOS(args []string, goos string, open func(string) error) error {
 	if err != nil {
 		return fmt.Errorf("create native proxy session token: %w", err)
 	}
-	proxyHandler := server.NewHandlerWithFallback(config.workerURL, config.propresenterURL, &http.Client{Timeout: outboundHTTPTimeout}, apiToken, bundledFrontend())
+	localHandler := server.NewHandlerWithFallback(config.workerURL, config.propresenterURL, &http.Client{Timeout: outboundHTTPTimeout}, apiToken, bundledFrontend())
+	router := &stableBackend{handler: localHandler, assets: offlineAssetRoutes(bundledFrontend(),localHandler)}
+	childConfig := backendConfig{WorkerURL: config.workerURL, ProPresenterURL: config.propresenterURL, Token: apiToken}
+	supervisorCtx, cancelSupervisor := context.WithCancel(context.Background())
+	defer cancelSupervisor()
+	supervisor := &backendSupervisor{router: router, config: childConfig, fallback: localHandler}
+	defer supervisor.close()
+	if exe, exeErr := os.Executable(); exeErr == nil {
+		ctx, cancel := context.WithTimeout(supervisorCtx, 3*time.Second)
+		if err := supervisor.replace(ctx, exe); err != nil { log.Print("native backend isolation unavailable; using built-in handler") }
+		cancel()
+	}
 	httpServer := &http.Server{
-		Handler:           proxyHandler,
+		Handler:           router,
 		ReadTimeout:       config.readTimeout,
 		WriteTimeout:      config.writeTimeout,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -157,6 +175,7 @@ func runForOS(args []string, goos string, open func(string) error) error {
 	go func() {
 		serveResult <- httpServer.Serve(listener)
 	}()
+	go supervisor.checkUpdates(supervisorCtx)
 
 	shutdownSignal, stopSignal := signalContext()
 	defer stopSignal()
@@ -165,6 +184,7 @@ func runForOS(args []string, goos string, open func(string) error) error {
 	go func() {
 		var serveErr error
 		shutdown := func() error {
+			cancelSupervisor()
 			shutdownContext, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			if err := httpServer.Shutdown(shutdownContext); err != nil {

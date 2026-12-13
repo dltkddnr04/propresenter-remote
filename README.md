@@ -77,7 +77,7 @@ ProPresenter가 실행 중인 macOS PC에서 Go 서버를 실행하면 브라우
 브라우저 GET/HEAD 그 외 경로       ->  Worker URL (정적 파일 및 SPA 폴백)
 ```
 
-기본 Worker URL은 `https://propresenter-remote.alice-data-lab.workers.dev/`입니다. Go 바이너리는 업데이트하지 않으며, Worker 배포 파이프라인이 Git의 최신 커밋을 빌드·배포해 최신 정적 파일을 제공하는 책임을 가집니다.
+기본 Worker URL은 `https://propresenter-remote.alice-data-lab.workers.dev/`입니다. Worker 배포 파이프라인은 최신 정적 UI를 제공하고, macOS 앱은 공개 포트와 메뉴 막대를 유지하는 supervisor 및 교체 가능한 Go HTTP backend로 구성됩니다. 배포자 공개 키가 포함된 앱은 서명된 신규 릴리스를 확인하여 실행 중인 요청이 없는 시점에 backend만 전환합니다. 자세한 조건은 [네이티브 무중단 업데이트](docs/native-hot-update.md)를 참고하세요.
 
 ```bash
 # 기본 Worker URL로 실행
