@@ -97,3 +97,27 @@ func TestPackagedBackendHandoff(t *testing.T){
 	select{case <-first.done:default:t.Fatal("old backend not retired")}
 	call()
 }
+
+func TestRetainedOfflineAssetsSurviveGenerationSwitch(t *testing.T) {
+	old := http.HandlerFunc(func(w http.ResponseWriter,_ *http.Request){fmt.Fprint(w,"old asset")})
+	next := http.HandlerFunc(func(w http.ResponseWriter,_ *http.Request){fmt.Fprint(w,"new backend")})
+	r := &stableBackend{handler:old,assets:map[string]http.Handler{"/__pp_offline/assets/old.js":old}}
+	if !r.trySwap(next){t.Fatal("idle swap refused")}
+	w:=httptest.NewRecorder()
+	r.ServeHTTP(w,httptest.NewRequest("GET","/__pp_offline/assets/old.js",nil))
+	if w.Body.String()!="old asset"{t.Fatal(w.Body.String())}
+}
+
+func TestPackagedArchiveStaging(t *testing.T) {
+	filename:=os.Getenv("PP_BACKEND_TEST_ARCHIVE")
+	version:=os.Getenv("PP_BACKEND_TEST_VERSION")
+	if filename==""||version==""{t.Skip("packaged archive not available")}
+	data,err:=os.ReadFile(filename);if err!=nil{t.Fatal(err)}
+	ctx,cancel:=context.WithTimeout(context.Background(),30*time.Second);defer cancel()
+	exe,dir,err:=stagePackage(ctx,&updatePackage{Tag:"v"+version,Archive:data})
+	if err!=nil{t.Fatal(err)}
+	defer os.RemoveAll(dir)
+	p,err:=startBackend(ctx,exe,backendConfig{WorkerURL:"http://127.0.0.1:1",ProPresenterURL:"http://127.0.0.1:1",Token:"test-token"})
+	if err!=nil{t.Fatal(err)}
+	p.close()
+}
