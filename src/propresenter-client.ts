@@ -14,12 +14,15 @@ export type LibraryResponse = paths['/v1/library/{library_id}']['get']['response
 
 const REQUEST_TIMEOUT_MS = 2_500;
 
+export type CommandOutcome = 'not-sent' | 'unknown' | 'http-error' | 'partial';
+
 export class ProPresenterApiError extends Error {
   constructor(
     message: string,
     readonly path: string,
     readonly status: number | null = null,
     readonly kind: 'network' | 'http' | 'decode' | 'command' = 'network',
+    readonly outcome?: CommandOutcome,
   ) {
     super(message);
     this.name = 'ProPresenterApiError';
@@ -114,7 +117,7 @@ function normalizeRuntimePlaylistTree(value: unknown): PlaylistTreeResponse | nu
 const playlistItemTypes = new Set(['presentation', 'placeholder', 'header', 'media', 'audio', 'livevideo']);
 
 function isPlaylistItem(value: unknown): boolean {
-  if (!isObject(value) || !isIdentifier(value.id, true) || typeof value.type !== 'string' || !playlistItemTypes.has(value.type)) return false;
+  if (!isObject(value) || !isIdentifier(value.id, true) || !Number.isInteger(value.id.index) || value.id.index < 0 || typeof value.type !== 'string' || !playlistItemTypes.has(value.type)) return false;
   if (has(value, 'is_hidden') && typeof value.is_hidden !== 'boolean') return false;
   if (has(value, 'is_pco') && typeof value.is_pco !== 'boolean') return false;
   if (!has(value, 'presentation_info') || value.presentation_info === null) return true;
@@ -184,7 +187,7 @@ function isActivePlaylistResponse(value: unknown): value is PlaylistActiveRespon
 }
 
 function isPresentationIndex(value: unknown): boolean {
-  if (!isObject(value) || !has(value, 'presentation_id') || !isFiniteNumber(value.index)) return false;
+  if (!isObject(value) || !has(value, 'presentation_id') || !isFiniteNumber(value.index) || !Number.isInteger(value.index) || value.index < 0) return false;
   return isIdentifier(value.presentation_id);
 }
 
@@ -459,15 +462,18 @@ export function apiBase(settings: ConnectionSettings): string {
 /** Normalize the user-facing host field without accepting a second arbitrary URL. */
 export function connectionUrl(settings: ConnectionSettings): string {
   const rawHost = settings.host.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  if (!rawHost || /[\s/?#@\\]/.test(rawHost) || !Number.isInteger(settings.port) || settings.port < 1 || settings.port > 65535) throw new Error('올바른 호스트와 포트를 입력해 주세요.');
   const host = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
-  return `http://${host}:${settings.port}`;
+  const parsed = new URL(`http://${host}:${settings.port}`);
+  if (!parsed.hostname || parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) throw new Error('올바른 호스트와 포트를 입력해 주세요.');
+  return `http://${parsed.hostname}:${settings.port}`;
 }
 
 /** Transport-only client. Domain normalization belongs in propresenter.ts. */
 export class ProPresenterClient {
   constructor(readonly base: string, private readonly fetcher: typeof fetch = fetch) {}
 
-  private async request(path: string, signal?: AbortSignal): Promise<Response> {
+  private async request<T>(path: string, signal: AbortSignal | undefined, consume: (response: Response) => Promise<T>, onDispatch?: () => void): Promise<T> {
     const controller = new AbortController();
     let rejectRace: ((reason?: unknown) => void) | null = null;
     const abortError = () => {
@@ -486,19 +492,25 @@ export class ProPresenterClient {
       rejectRace?.(new ProPresenterApiError(`ProPresenter 요청 시간 초과: ${path}`, path, null, 'network'));
     }, REQUEST_TIMEOUT_MS);
     try {
-      if (signal?.aborted) abort();
-      const fetchPromise = Promise.resolve().then(() => this.fetcher.call(globalThis, `${this.base}${path}`, {
+      if (signal?.aborted) { abort(); return await cancellation; }
+      const fetchPromise = Promise.resolve().then(() => {
+        if (controller.signal.aborted) throw abortError();
+        onDispatch?.();
+        return this.fetcher.call(globalThis, `${this.base}${path}`, {
         cache: 'no-store',
-        headers: { Accept: 'application/json' },
+        ...(onDispatch ? { redirect: 'error' as const } : {}),
+        headers: { Accept: 'application/json', ...(this.base === '' && onDispatch ? { 'X-ProPresenter-Command': '1' } : {}) },
         signal: controller.signal,
-      }));
+      }); });
       // A non-standard fetch receiver may ignore AbortController. Keep its
       // eventual rejection observed while the explicit race still guarantees
       // that every request settles within the client deadline.
       void fetchPromise.catch(() => undefined);
       const response = await Promise.race([fetchPromise, cancellation]);
       if (!response.ok) throw new ProPresenterApiError(`${response.status} ${path}`, path, response.status, 'http');
-      return response;
+      const consumed = Promise.resolve().then(() => consume(response));
+      void consumed.catch(() => undefined);
+      return await Promise.race([consumed, cancellation]);
     } catch (error) {
       if (error instanceof ProPresenterApiError) throw error;
       // React Query uses the propagated AbortError to discard a superseded
@@ -513,7 +525,7 @@ export class ProPresenterClient {
   }
 
   private async getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
-    const response = await this.request(path, signal);
+    return this.request(path, signal, async (response) => {
     let value: unknown;
     try { value = await response.json(); }
     catch (error) { if (signal?.aborted) throw error; throw new ProPresenterApiError(`ProPresenter 응답을 읽을 수 없습니다: ${path}`, path, response.status, 'decode'); }
@@ -530,6 +542,7 @@ export class ProPresenterClient {
         'decode',
       );
     }
+    });
   }
 
   private decoderFor(path: string): (value: unknown, path: string) => unknown {
@@ -547,7 +560,27 @@ export class ProPresenterClient {
   }
 
   private async command(path: string, signal?: AbortSignal): Promise<void> {
-    await this.request(path, signal);
+    let dispatched = false;
+    try {
+      await this.request(path, signal, async (response) => {
+        if (response.body) void response.body.cancel().catch(() => undefined);
+      }, () => { dispatched = true; });
+    } catch (error) {
+      // A transport failure after dispatch cannot establish that a GET trigger
+      // did not execute. Never automatically retry it or describe it as unsent.
+      if (!dispatched) {
+        if (error instanceof Error) Object.assign(error, { outcome: 'not-sent' });
+        throw error;
+      }
+      const original = error instanceof ProPresenterApiError ? error : null;
+      const outcome = original?.kind === 'http' && original.status !== null && original.status < 500
+        ? 'http-error' : 'unknown';
+      const detail = error instanceof Error ? error.message : '명령 응답 확인 실패';
+      const message = outcome === 'unknown'
+        ? detail + ' · 실행 여부 불명: 현재 출력을 확인한 뒤 다시 조작해 주세요.'
+        : detail + ' · 서버가 오류 응답을 반환했습니다.';
+      throw new ProPresenterApiError(message, path, original?.status ?? null, original?.kind ?? 'network', outcome);
+    }
   }
 
   presentationPosition(signal?: AbortSignal) { return this.getJson<PresentationPositionResponse>('/v1/presentation/slide_index?chunked=false', signal); }

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"testing/fstest"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -215,6 +216,7 @@ func TestNewHandlerWithTokenProtectsAPIAndDoesNotForwardToken(t *testing.T) {
 	authorized := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "http://proxy.local/v1/trigger/next", nil)
 	request.AddCookie(&http.Cookie{Name: nativeTokenCookieName, Value: "random-session-token"})
+	request.Header.Set("X-ProPresenter-Command", "1")
 	handler.ServeHTTP(authorized, request)
 	if authorized.Code != http.StatusNoContent {
 		t.Fatalf("authorized status = %d, want %d", authorized.Code, http.StatusNoContent)
@@ -222,6 +224,62 @@ func TestNewHandlerWithTokenProtectsAPIAndDoesNotForwardToken(t *testing.T) {
 	if strings.Contains(forwardedCookie, nativeTokenCookieName) {
 		t.Fatalf("native token was forwarded upstream: %q", forwardedCookie)
 	}
+}
+
+func TestNativeAPIRejectsUnsafeRoutesAndCommandMethods(t *testing.T) {
+	calls := 0
+	transport := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		calls++
+		if request.Header.Get("X-ProPresenter-Command") != "" { t.Fatal("intent forwarded upstream") }
+		return response(request, http.StatusNoContent, nil, ""), nil
+	})
+	handler := NewHandlerWithToken("http://worker.local", "http://propresenter.local", &http.Client{Transport: transport}, "test-token")
+	cases := []struct{ method, path, site, intent string; status int }{
+		{"HEAD", "/v1/trigger/next", "same-origin", "1", 405},
+		{"GET", "/v1/trigger/next", "cross-site", "1", 403},
+		{"GET", "/v1/trigger/next", "", "", 403},
+		{"GET", "/v1/clear/all", "same-origin", "1", 404},
+		{"GET", "/v1/playlist/../0/trigger", "same-origin", "1", 404},
+		{"GET", "/v1/trigger/next", "same-origin", "1", 204},
+		{"GET", "/v1/presentation/active", "", "", 204},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(tc.method, "http://proxy.local"+tc.path, nil)
+		req.AddCookie(&http.Cookie{Name: nativeTokenCookieName, Value: "test-token"})
+		req.Header.Set("Sec-Fetch-Site", tc.site)
+		req.Header.Set("X-ProPresenter-Command", tc.intent)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != tc.status { t.Fatalf("%s %s: %d want %d", tc.method, tc.path, rec.Code, tc.status) }
+	}
+	if calls != 2 { t.Fatalf("unexpected forwarded calls: %d", calls) }
+}
+
+func TestAuthenticatedBootstrapStripsQueryAndReferrer(t *testing.T) {
+	calls := 0
+	transport := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		calls++
+		if request.URL.Query().Has(nativeBootstrapParam) || request.Header.Get("Referer") != "" {
+			t.Fatal("bootstrap credential reached upstream")
+		}
+		return response(request, http.StatusNoContent, nil, ""), nil
+	})
+	handler := NewHandlerWithToken("http://worker.local", "http://propresenter.local", &http.Client{Transport: transport}, "test-token")
+	for _, path := range []string{"/?propresenter-native-token=test-token&keep=1", "/v1/status/slide?propresenter-native-token=test-token&keep=1"} {
+		req := httptest.NewRequest(http.MethodGet, "http://proxy.local"+path, nil)
+		req.AddCookie(&http.Cookie{Name: nativeTokenCookieName, Value: "test-token"})
+		req.Header.Set("Referer", "http://proxy.local/?propresenter-native-token=test-token")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if path[1] == '?' {
+			if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/?keep=1" || rec.Header().Get("Referrer-Policy") != "no-referrer" || rec.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("unexpected bootstrap response: %d %v", rec.Code, rec.Header())
+			}
+		} else if rec.Code != http.StatusNoContent {
+			t.Fatalf("unexpected API response: %d", rec.Code)
+		}
+	}
+	if calls != 1 { t.Fatalf("upstream calls = %d, want 1", calls) }
 }
 
 func TestNewHandlerWithTokenNeverForwardsSecretToEitherUpstream(t *testing.T) {
@@ -313,4 +371,47 @@ func response(request *http.Request, status int, header http.Header, body string
 		ContentLength: int64(len(body)),
 		Request:       request,
 	}
+}
+
+func TestPairedRouteRejectsNestedEncodingAndControls(t *testing.T) {
+	for _, path := range []string{"/v1/presentation/a%252fb", "/v1/presentation/%252e%252e", "/v1/presentation/a%0Ab", "/v1/presentation/a%7Fb"} {
+		if allowed, _ := apiRoute(path); allowed { t.Errorf("unsafe path allowed: %s", path) }
+	}
+}
+
+func TestBundledFrontendFallbackIsolatedAndAuthenticated(t *testing.T) {
+	offline := fstest.MapFS{
+		"index.html": &fstest.MapFile{Data: []byte("<html><script src='/__pp_offline/assets/bundle.js'></script>offline</html>")},
+		"assets/bundle.js": &fstest.MapFile{Data: []byte("offline JS")},
+	}
+	calls := 0
+	fail := false
+	network := false
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if req.URL.Host == "propresenter.local" { return response(req, 503, nil, "device error"), nil }
+		if network { return nil, errors.New("offline") }
+		if fail { return response(req, 503, http.Header{"Content-Type": {"text/plain"}, "X-Worker-Error": {"old"}}, "worker error"), nil }
+		return response(req, 200, http.Header{"Content-Type": {"text/html"}}, "online UI"), nil
+	})
+	h := NewHandlerWithFallback("http://worker.local", "http://propresenter.local", &http.Client{Transport: transport}, "test-token", offline)
+	get := func(path string, authenticated bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "http://proxy.local"+path, nil)
+		if authenticated { req.AddCookie(&http.Cookie{Name: nativeTokenCookieName, Value: "test-token"}) }
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	if r := get("/", true); r.Code != 200 || r.Body.String() != "online UI" { t.Fatalf("online response: %d %s", r.Code, r.Body.String()) }
+	fail = true
+	if r := get("/remote", true); r.Code != 200 || !strings.Contains(r.Body.String(), "offline</html>") || r.Header().Get("X-Worker-Error") != "" || r.Header().Get("X-ProPresenter-Frontend") != "bundled" { t.Fatalf("fallback: %d %v %s", r.Code, r.Header(), r.Body.String()) }
+	network = true
+	if r := get("/", true); r.Code != 200 || r.Header().Get("X-ProPresenter-Frontend") != "bundled" { t.Fatalf("network fallback: %d", r.Code) }
+	before := calls
+	if r := get("/__pp_offline/assets/bundle.js", true); r.Code != 200 || r.Body.String() != "offline JS" { t.Fatalf("asset: %d %s", r.Code, r.Body.String()) }
+	if r := get("/__pp_offline/assets/bundle.js", false); r.Code != 401 { t.Fatalf("unauthenticated asset: %d", r.Code) }
+	if r := get("/__pp_offline/assets/../index.html", true); r.Code != 404 { t.Fatalf("traversal: %d", r.Code) }
+	if r := get("/?offline=1", true); r.Code != 200 || r.Header().Get("X-ProPresenter-Frontend") != "bundled" { t.Fatalf("manual fallback: %d", r.Code) }
+	if calls != before { t.Fatalf("local resources contacted upstream") }
+	if r := get("/v1/status/layers", true); r.Code != 503 || r.Body.String() != "device error" { t.Fatalf("API fallback must never hide device failure: %d %s", r.Code, r.Body.String()) }
 }

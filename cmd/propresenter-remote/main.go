@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -64,6 +65,17 @@ func main() {
 	}
 }
 
+// The fallback is a signed resource of the .app bundle. Standalone go run
+// remains supported without bundled resources.
+func bundledFrontend() fs.FS {
+	executable, err := os.Executable()
+	if err != nil { return nil }
+	dir := filepath.Join(filepath.Dir(executable), "..", "Resources", "offline")
+	root := os.DirFS(dir)
+	if info, err := fs.Stat(root, "index.html"); err != nil || info.IsDir() { return nil }
+	return root
+}
+
 func run(args []string) error {
 	return runForOS(args, runtime.GOOS, openBrowser)
 }
@@ -101,7 +113,7 @@ func runForOS(args []string, goos string, open func(string) error) error {
 	if err != nil {
 		return fmt.Errorf("create native proxy session token: %w", err)
 	}
-	proxyHandler := server.NewHandlerWithToken(config.workerURL, config.propresenterURL, &http.Client{Timeout: outboundHTTPTimeout}, apiToken)
+	proxyHandler := server.NewHandlerWithFallback(config.workerURL, config.propresenterURL, &http.Client{Timeout: outboundHTTPTimeout}, apiToken, bundledFrontend())
 	httpServer := &http.Server{
 		Handler:           proxyHandler,
 		ReadTimeout:       config.readTimeout,
@@ -128,13 +140,13 @@ func runForOS(args []string, goos string, open func(string) error) error {
 	if accessErr != nil {
 		return accessErr
 	}
-	log.Printf("Share this URL on the local network: %s", accessURL)
+	log.Print("Share the pairing URL from the menu bar (credential omitted from logs).")
 	if open == nil {
 		open = func(string) error { return nil }
 	}
 	openLocalBrowser := func() {
 		if openErr := open(urlToOpen); openErr != nil {
-			log.Printf("could not open %s: %v", urlToOpen, openErr)
+			log.Print("could not open local browser (pairing credential omitted from logs)")
 		}
 	}
 	if config.open {
@@ -365,7 +377,7 @@ func validateListenAddress(address string) error {
 }
 
 func browserURL(listenAddress string) (string, error) {
-	_, port, err := net.SplitHostPort(listenAddress)
+	host, port, err := net.SplitHostPort(listenAddress)
 	if err != nil {
 		return "", fmt.Errorf("invalid listen address %q: %w", listenAddress, err)
 	}
@@ -373,7 +385,8 @@ func browserURL(listenAddress string) (string, error) {
 	if err != nil || portNumber < 0 || portNumber > 65535 {
 		return "", fmt.Errorf("invalid listen port %q", port)
 	}
-	return fmt.Sprintf("http://127.0.0.1:%d", portNumber), nil
+	if host == "" || host == "0.0.0.0" || host == "::" { host = "127.0.0.1" }
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(portNumber)), nil
 }
 
 func nativeBootstrapURL(raw, token string) (string, error) {

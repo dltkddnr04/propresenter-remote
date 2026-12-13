@@ -2,12 +2,14 @@ package server
 
 import (
 	"context"
+	"io/fs"
 	"crypto/subtle"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -32,6 +34,7 @@ type handler struct {
 	worker       http.Handler
 	propresenter http.Handler
 	apiToken     string
+	fallback     fs.FS
 }
 
 // NewHandler creates the local reverse proxy for the Worker UI and
@@ -49,6 +52,11 @@ func NewHandler(workerURL, propresenterURL string, client *http.Client) http.Han
 // API uses GET for output-changing operations. The token is bootstrapped by
 // the HTML response as an HttpOnly same-origin cookie.
 func NewHandlerWithToken(workerURL, propresenterURL string, client *http.Client, apiToken string) http.Handler {
+	return NewHandlerWithFallback(workerURL, propresenterURL, client, apiToken, nil)
+}
+
+// NewHandlerWithFallback optionally serves a version-isolated bundled UI when the Worker cannot supply a navigation document.
+func NewHandlerWithFallback(workerURL, propresenterURL string, client *http.Client, apiToken string, fallback fs.FS) http.Handler {
 	workerTarget, err := parseUpstreamURL(workerURL)
 	if err != nil {
 		return configurationErrorHandler{label: "worker", err: err}
@@ -63,6 +71,7 @@ func NewHandlerWithToken(workerURL, propresenterURL string, client *http.Client,
 		worker:       newReverseProxy(workerTarget, client, false, apiToken),
 		propresenter: newReverseProxy(propresenterTarget, client, true, apiToken),
 		apiToken:     apiToken,
+		fallback:     fallback,
 	}
 }
 
@@ -96,6 +105,13 @@ func newReverseProxy(target *url.URL, client *http.Client, isProPresenter bool, 
 			// The proxy has already authenticated the request in ServeHTTP.
 			removeCookie(request.Header, nativeTokenCookieName)
 			deleteHeaderCaseInsensitive(request.Header, nativeTokenHeader)
+			deleteHeaderCaseInsensitive(request.Header, "X-ProPresenter-Command")
+			deleteHeaderCaseInsensitive(request.Header, "Referer")
+			query := request.URL.Query()
+			if query.Has(nativeBootstrapParam) {
+				query.Del(nativeBootstrapParam)
+				request.URL.RawQuery = query.Encode()
+			}
 
 			incomingPath := request.URL.EscapedPath()
 			if incomingPath == "" {
@@ -138,6 +154,7 @@ func newReverseProxy(target *url.URL, client *http.Client, isProPresenter bool, 
 			removeHopByHopHeaders(response.Header)
 			response.Header.Set("X-Content-Type-Options", "nosniff")
 			response.Header.Set("Referrer-Policy", "no-referrer")
+			if isProPresenter && apiToken != "" { response.Header.Set("Cache-Control", "no-store") }
 			if !isProPresenter && isHTMLResponse(response) {
 				response.Header.Add("Set-Cookie", nativeCookie)
 				if apiToken != "" {
@@ -284,12 +301,64 @@ func secureTokenEqual(actual, expected string) bool {
 	return subtle.ConstantTimeCompare([]byte(actual), []byte(expected)) == 1
 }
 
+// apiRoute classifies the exact read and output-changing endpoints used by the app.
+// Decode one segment at a time and never allow embedded separators or traversal.
+func apiRoute(rawPath string) (allowed, command bool) {
+	parts := strings.Split(strings.TrimPrefix(rawPath, "/"), "/")
+	for i, part := range parts {
+		decoded, err := url.PathUnescape(part)
+		if err != nil || decoded == "" || decoded == "." || decoded == ".." || strings.ContainsAny(decoded, "/\\%\x00") {
+			return false, false
+		}
+		for _, ch := range decoded { if ch < 32 || ch == 127 { return false, false } }
+		parts[i] = decoded
+	}
+	if len(parts) < 2 || parts[0] != "v1" { return false, false }
+	index := func(s string) bool { n, err := strconv.Atoi(s); return err == nil && n >= 0 && strconv.Itoa(n) == s }
+	switch len(parts) {
+	case 2:
+		return parts[1] == "playlists" || parts[1] == "libraries", false
+	case 3:
+		switch parts[1] {
+		case "presentation", "playlist", "library": return true, false
+		case "status": return parts[2] == "slide" || parts[2] == "layers", false
+		case "trigger":
+			ok := parts[2] == "next" || parts[2] == "previous"
+			return ok, ok
+		}
+	case 5:
+		if parts[1] == "presentation" && parts[3] == "thumbnail" && index(parts[4]) { return true, false }
+		if (parts[1] == "playlist" || parts[1] == "presentation" && parts[2] == "active") && index(parts[3]) && parts[4] == "trigger" { return true, true }
+	case 6:
+		if parts[1] == "presentation" && parts[2] == "active" && parts[3] == "group" && index(parts[4]) && parts[5] == "trigger" { return true, true }
+		if parts[1] == "library" && index(parts[4]) && parts[5] == "trigger" { return true, true }
+		if parts[1] == "playlist" && index(parts[3]) && parts[4] == "thumbnail" && index(parts[5]) { return true, false }
+	case 7:
+		if parts[1] == "playlist" && parts[2] == "active" && parts[3] == "presentation" && index(parts[4]) && parts[5] == "thumbnail" && index(parts[6]) { return true, false }
+	}
+	return false, false
+}
+
+func commandIntent(request *http.Request, token string) bool {
+	site := request.Header.Get("Sec-Fetch-Site")
+	if site != "" && site != "same-origin" && site != "none" { return false }
+	if origin := request.Header.Get("Origin"); origin != "" {
+		scheme := "http"
+		if request.TLS != nil { scheme = "https" }
+		if origin != scheme + "://" + request.Host { return false }
+	}
+	if secureTokenEqual(request.Header.Get(nativeTokenHeader), token) || request.Header.Get("X-ProPresenter-Command") == "1" { return true }
+	mode := request.Header.Get("Sec-Fetch-Mode")
+	return site == "same-origin" && (mode == "cors" || mode == "same-origin")
+}
+
 func (proxy *handler) ServeHTTP(responseWriter http.ResponseWriter, request *http.Request) {
 	if request.Method != http.MethodGet && request.Method != http.MethodHead {
 		responseWriter.Header().Set("Allow", "GET, HEAD")
 		http.Error(responseWriter, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if _, err := url.ParseQuery(request.URL.RawQuery); err != nil { http.Error(responseWriter, "invalid query", http.StatusBadRequest); return }
 	isAPI := request.URL.Path == "/v1" || strings.HasPrefix(request.URL.Path, "/v1/")
 	if isAPI {
 		if !hasNativeToken(request, proxy.apiToken) {
@@ -297,11 +366,19 @@ func (proxy *handler) ServeHTTP(responseWriter http.ResponseWriter, request *htt
 			http.Error(responseWriter, "native proxy session required", http.StatusUnauthorized)
 			return
 		}
-	} else if proxy.apiToken != "" && !hasNativeToken(request, proxy.apiToken) {
+		if proxy.apiToken != "" {
+			allowed, command := apiRoute(request.URL.EscapedPath())
+			if !allowed { http.Error(responseWriter, "API route unavailable", http.StatusNotFound); return }
+			if command {
+				if request.Method != http.MethodGet { http.Error(responseWriter, "method not allowed", http.StatusMethodNotAllowed); return }
+				if !commandIntent(request, proxy.apiToken) { http.Error(responseWriter, "command intent required", http.StatusForbidden); return }
+			}
+		}
+	} else if proxy.apiToken != "" && (!hasNativeToken(request, proxy.apiToken) || request.URL.Query().Has(nativeBootstrapParam)) {
 		// Do not make the token discoverable by simply fetching the Worker HTML
 		// from another LAN device. The native app/QR URL carries the one-time
 		// bootstrap value; after the redirect the browser uses the HttpOnly cookie.
-		if request.URL.Query().Get(nativeBootstrapParam) != proxy.apiToken {
+		if !hasNativeToken(request, proxy.apiToken) && !secureTokenEqual(request.URL.Query().Get(nativeBootstrapParam), proxy.apiToken) {
 			responseWriter.Header().Set("WWW-Authenticate", "Native proxy session")
 			http.Error(responseWriter, "native proxy session required", http.StatusUnauthorized)
 			return
@@ -311,10 +388,36 @@ func (proxy *handler) ServeHTTP(responseWriter http.ResponseWriter, request *htt
 		request.URL.RawQuery = query.Encode()
 		responseWriter.Header().Add("Set-Cookie", nativeCookie)
 		responseWriter.Header().Add("Set-Cookie", nativeTokenCookie(proxy.apiToken))
+		responseWriter.Header().Set("Cache-Control", "no-store")
+		responseWriter.Header().Set("Referrer-Policy", "no-referrer")
 		http.Redirect(responseWriter, request, request.URL.RequestURI(), http.StatusFound)
 		return
 	}
 
+	// Authentication applies to both bundled assets and navigation, just as
+	// it does to Worker assets. Never fall back on a ProPresenter API error.
+	if !isAPI && proxy.fallback != nil {
+		if strings.HasPrefix(request.URL.Path, offlinePrefix) {
+			proxy.serveOfflineAsset(responseWriter, request)
+			return
+		}
+		if isNavigation(request.URL.Path) {
+			if request.URL.Query().Get("offline") == "1" {
+				proxy.serveOfflineIndex(responseWriter, request)
+				return
+			}
+			// Suppress an upstream error response before committing its headers.
+			// Successful Worker HTML remains the primary, automatically updated UI.
+			writer := &navigationWriter{ResponseWriter: responseWriter}
+			ctx, cancel := context.WithTimeout(request.Context(), 5*time.Second)
+			defer cancel()
+			proxy.worker.ServeHTTP(writer, request.WithContext(ctx))
+			if writer.failed {
+				proxy.serveOfflineIndex(responseWriter, request)
+			}
+			return
+		}
+	}
 	var upstream http.Handler
 	if isAPI {
 		upstream = proxy.propresenter

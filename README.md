@@ -95,10 +95,11 @@ open -a ".build/ProPresenter Remote.app"
 Go가 설치된 환경에서 저장소 루트에서 실행합니다.
 
 ```bash
+npm ci
 sh scripts/package-macos.sh
 ```
 
-스크립트는 Apple Silicon(`arm64`)과 Intel(`x86_64`)을 모두 포함한 Universal 2 앱을 만들고, 최종 `.app` 번들 전체에 ad-hoc 서명을 적용합니다. 결과물은 `.build/ProPresenter Remote.app`이며, Go 바이너리와 최소 `Info.plist`, 코드 서명 메타데이터만 포함합니다. `node_modules/`, `dist/`, `git` 및 Worker 정적 파일은 앱 번들에 포함하지 않습니다. Finder에서 앱을 열면 메뉴 막대에 `PR`이 표시됩니다. `PR`을 클릭하면 휴대폰용 QR 코드와 접속 URL이 열립니다. 같은 Wi-Fi의 휴대폰으로 QR을 스캔하거나 표시된 `http://Mac-IP:8787` 주소를 열면 됩니다. 메뉴에서 브라우저를 열거나 Worker URL을 바꿀 수 있으며, 바꾼 URL은 `~/Library/Application Support/ProPresenter Remote/config.json`에 저장되어 다음 실행부터 사용됩니다.
+스크립트는 Apple Silicon(`arm64`)과 Intel(`x86_64`)을 모두 포함한 Universal 2 앱을 만들고, 최종 `.app` 번들 전체에 ad-hoc 서명을 적용합니다. 결과물은 `.build/ProPresenter Remote.app`이며 Go 바이너리, `Info.plist`, 코드 서명 메타데이터 및 별도의 내장 오프라인 UI를 포함합니다. 평상시 최신 Worker UI를 사용하며, Worker 탐색 문서가 5xx 또는 연결 실패를 반환하면 서명된 앱 번들의 UI로 전환합니다. `/?offline=1` 또는 `/remote?offline=1`로 내장 UI를 직접 열 수도 있습니다. 내장 UI의 자산은 별도 URL namespace에서 제공되어 Worker 버전과 섞이지 않습니다. `node_modules/` 및 `.git/`은 포함하지 않습니다. Finder에서 앱을 열면 메뉴 막대에 `PR`이 표시됩니다. `PR`을 클릭하면 휴대폰용 QR 코드와 접속 URL이 열립니다. 같은 Wi-Fi의 휴대폰으로 QR을 스캔하거나 표시된 `http://Mac-IP:8787` 주소를 열면 됩니다. 메뉴에서 브라우저를 열거나 Worker URL을 바꿀 수 있으며, 바꾼 URL은 `~/Library/Application Support/ProPresenter Remote/config.json`에 저장되어 다음 실행부터 사용됩니다.
 
 다른 Mac으로 복사했거나 다운로드한 앱에서 Gatekeeper가 계속 열기를 막는 경우, 신뢰할 수 있는 앱인지 확인한 뒤 Finder에서 앱을 우클릭하고 `열기`를 선택해 실행할 수 있습니다. 그래도 막히면 앱 경로에 맞춰 다음처럼 quarantine 속성을 제거해야 할 수 있습니다.
 
@@ -122,6 +123,10 @@ xattr -dr com.apple.quarantine "/path/to/ProPresenter Remote.app"
 Worker URL 우선순위는 `-worker-url` > `PROPPRESENTER_WORKER_URL` > 메뉴에서 저장한 URL > 기본 URL입니다. 메뉴에서 바꾼 URL은 실행 중인 서버에는 적용되지 않으므로, 저장 후 메뉴의 `종료`를 누르고 앱을 다시 열면 됩니다.
 
 QR 접속은 PC와 휴대폰이 같은 네트워크에 있고 macOS 방화벽에서 `8787` 인바운드 연결이 허용될 때 동작합니다. ProPresenter의 로컬 API 포트 `1025`는 외부에 직접 노출하지 않는 구성을 권장합니다. native proxy에는 실행별 랜덤 세션 토큰이 필요하지만, 여전히 신뢰할 수 있는 LAN/VPN과 방화벽 정책 안에서 사용하세요.
+
+## 자동 검증 및 macOS 릴리스
+
+GitHub Actions의 Linux/macOS 검증 및 Universal 2 ZIP 산출물, 버전 태그 릴리스 절차는 [자동화 문서](docs/automation.md)를 참고하세요.
 
 ## 배포
 

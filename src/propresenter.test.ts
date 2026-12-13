@@ -35,6 +35,7 @@ describe('official OpenAPI adapter', () => {
     expect(connectionUrl({ host: ' 172.30.1.51 ', port: 1025 })).toBe('http://172.30.1.51:1025');
     expect(connectionUrl({ host: 'https://propresenter.local/', port: 1025 })).toBe('http://propresenter.local:1025');
     expect(connectionUrl({ host: 'fe80::1', port: 1025 })).toBe('http://[fe80::1]:1025');
+    for (const host of ['example.com:1025', 'example.com/path', 'example.com?x=1', 'user@example.com']) expect(() => connectionUrl({ host, port: 1025 })).toThrow();
   });
   it('can address library commands by the non-deprecated library name', async () => {
     let requested = '';
@@ -62,6 +63,14 @@ describe('official OpenAPI adapter', () => {
     const activeArrangement = make([{ name: 'Chorus', slides: ['B'] }, { name: 'Chorus', slides: ['A'] }]).map((slide) => ({ ...slide, cueIndex: slide.cueIndex as never }));
     const context = { arrangementName: 'Full' } as never;
     expect(resolveActiveCueIndex(context, source[1], activeArrangement)).toEqual({ status: 'matched', cueIndex: activeArrangement[0].cueIndex });
+  });
+  it('does not identify a reordered duplicate chorus by its old occurrence', () => {
+    const make = (groups: string[][]) => flattenSlides({ groups: groups.map((texts) => ({ name: 'Chorus', color: {}, slides: texts.map((text) => ({ enabled: true, text, notes: '', label: '', color: {} })) })), has_timeline: false, destination: 'presentation' }, 'presentation');
+    const source = make([['Same', 'A-next'], ['Same', 'B-next']]);
+    const active = make([['Same', 'B-next'], ['Same', 'A-next']]);
+    expect(resolveActiveCueIndex({ arrangementName: 'Full' } as never, source[2], active)).toEqual({ status: 'matched', cueIndex: active[0].cueIndex });
+    const ambiguous = make([['Same', 'B-next'], ['Same', 'B-next']]);
+    expect(resolveActiveCueIndex({ arrangementName: 'Full' } as never, source[2], ambiguous)).toEqual({ status: 'ambiguous' });
   });
   it('keeps equal text in different groups tied to the selected group', () => {
     const make = (groups: Array<{ name: string; text: string }>) => flattenSlides({ groups: groups.map((group) => ({ name: group.name, color: {}, slides: [{ enabled: true, text: group.text, notes: '', label: '', color: {} }] })), has_timeline: false, destination: 'presentation' as const }, 'presentation');

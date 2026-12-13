@@ -1,7 +1,7 @@
 {
   "name": "propresenter-remote",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
@@ -14,6 +14,7 @@
     "openapi:check": "node tools/openapi/check.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "e2e:hermetic": "playwright test -c playwright.hermetic.config.ts",
     "e2e:readonly": "playwright test e2e/readonly.spec.ts",
     "e2e:observe": "playwright test e2e/observe.spec.ts",
     "e2e:live": "playwright test e2e/live-commands.spec.ts"
@@ -25,6 +26,7 @@
   },
   "devDependencies": {
     "@playwright/test": "^1.52.0",
+    "@types/node": "^22.20.8",
     "@types/react": "^19.0.8",
     "@types/react-dom": "^19.0.3",
     "@vitejs/plugin-react": "^4.3.4",

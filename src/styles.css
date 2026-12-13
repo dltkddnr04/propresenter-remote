@@ -117,3 +117,6 @@ input { width: 100%; border: 1px solid #46557a; border-radius: 10px; padding: 14
 .remote-group-strip button:disabled { cursor:wait; opacity:.6; }
 @media (min-width:721px) { .remote-app { max-width:520px; margin:0 auto; border-right:1px solid #2a3550; border-left:1px solid #2a3550; } }
 @media (max-width:390px) { .remote-header { padding:7px 8px; } .remote-header button { padding:6px 7px; font-size:.68rem; } .remote-mode-switch button { padding:6px; font-size:.68rem; } .remote-status { font-size:.66rem; } }
+
+.offline-notice { position: fixed; right: 12px; bottom: 12px; z-index: 100; max-width: calc(100vw - 24px); padding: 8px 12px; border-radius: 8px; background: #633f08; color: #fff; font-size: 12px; box-shadow: 0 2px 12px #0005; }
+.offline-notice a { color: inherit; text-decoration: underline; margin-left: 8px; }
