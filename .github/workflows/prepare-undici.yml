@@ -1,0 +1,31 @@
+name: Prepare undici security lock
+on:
+  push:
+    branches: [hardening/full-audit-phase1]
+    paths: ['.github/workflows/prepare-undici.yml']
+permissions:
+  contents: read
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Resolve patched transitive package
+        run: |
+          cp package-lock.json /tmp/old-lock.json
+          npm update undici --package-lock-only --ignore-scripts
+          npm audit --audit-level=high
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          const old=JSON.parse(fs.readFileSync('/tmp/old-lock.json','utf8'));
+          const next=JSON.parse(fs.readFileSync('package-lock.json','utf8'));
+          const changes=Object.entries(next.packages).filter(([k,v])=>JSON.stringify(old.packages[k])!==JSON.stringify(v));
+          const removed=Object.keys(old.packages).filter(k=>!(k in next.packages));
+          console.log('PP_PATCH '+JSON.stringify({changes,removed}));
+          JS
