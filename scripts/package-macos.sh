@@ -50,7 +50,7 @@ if ! lipo -create "$ARM64_BINARY" "$AMD64_BINARY" -output "$APP_BINARY"; then
 fi
 
 lipo -info "$APP_BINARY"
-lipo -verify_arch arm64 x86_64 "$APP_BINARY"
+lipo "$APP_BINARY" -verify_arch arm64 x86_64
 
 cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

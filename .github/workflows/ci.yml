@@ -61,6 +61,7 @@ jobs:
         with:
           name: macos-${{ github.sha }}
           path: .build/release/
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
   release:
@@ -86,3 +87,48 @@ jobs:
         run: |
           (cd release && sha256sum -c SHA256SUMS)
           gh release create "$GITHUB_REF_NAME" release/* --verify-tag --generate-notes --notes "Universal 2 build; ad-hoc signed, not notarized. Source: $GITHUB_SHA"
+
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PP_ACTIONS_DEPLOY == '1'
+    needs: [verify, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production
+    concurrency:
+      group: propresenter-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-${{ github.sha }}
+          path: dist
+      - name: Verify source and deploy the verified artifact
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          test "$(cat dist/build-revision.txt)" = "$GITHUB_SHA"
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          test -n "$CLOUDFLARE_API_TOKEN"
+          test -n "$CLOUDFLARE_ACCOUNT_ID"
+          npx --no-install wrangler deploy
+      - name: Verify deployed source and SPA routes
+        run: |
+          set -euo pipefail
+          base=https://propresenter-remote.alice-data-lab.workers.dev
+          for attempt in {1..10}; do
+            if [ "$(curl -fsS --max-time 10 "$base/build-revision.txt?sha=$GITHUB_SHA")" = "$GITHUB_SHA" ]; then
+              curl -fsS --max-time 10 "$base/" >/dev/null
+              curl -fsS --max-time 10 "$base/remote" >/dev/null
+              exit 0
+            fi
+            sleep 3
+          done
+          exit 1

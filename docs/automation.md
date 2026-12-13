@@ -5,3 +5,5 @@ CI runs on Linux and macOS using standard GitHub-hosted runners. Linux verifies 
 Cloudflare's existing Git integration remains the production deployment owner until a verified migration is arranged. Do not enable two competing deployment owners. Require the verify and macos jobs in main branch rules before relying on CI as a merge gate. No workflow accesses the physical ProPresenter or runs live-output E2E.
 
 The current PR is an initial hardening tranche, not a claim that all audit findings or physical device behavior have been resolved. In particular the ProPresenter API lacks atomic compare-and-trigger and stable arrangement identity in some responses; an authenticated remote frontend remains trusted. 
+
+To migrate production to the Actions deploy job, configure the production environment with `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` secrets, verify the environment policy and turn off the old Worker Git deployment only during a controlled cutover. Set repository variable `PP_ACTIONS_DEPLOY=1` only when ready. The deploy job consumes the verified web artifact and checks main HEAD before deployment. It is disabled by default.

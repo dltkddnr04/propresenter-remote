@@ -20,6 +20,10 @@ describe('session connection health', () => {
     expect(connectionHealth({ isError: true, error: new Error('offline') }, state, 1000, 6_000)).toEqual({ status: 'error', error: 'offline' });
   });
 
+  it('reports a stalled poll after the grace window even without a rejected query', () => {
+    expect(connectionHealth({ isError: false, error: null }, state, 1000, 6_000).status).toBe('error');
+  });
+
   it('keeps output diagnostics while the session remains connected', () => {
     expect(connectionHealth({ isError: false, error: null }, state, 1000, 2_000, new Error('status decode failed'))).toEqual({ status: 'connected', error: 'status decode failed' });
   });

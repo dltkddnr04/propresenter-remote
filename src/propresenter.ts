@@ -70,6 +70,8 @@ export type PresentationCueTarget = Pick<Slide, 'cueIndex' | 'text' | 'notes' | 
   sourceArrangementFingerprint?: string;
   /** Provider transition generation for the verified source arrangement. */
   sourceArrangementGeneration?: number;
+  /** Generic presentation snapshot for library-scoped commands. */
+  sourcePresentationFingerprint?: string;
 };
 
 export function acceptCanonicalSnapshot(previous: CanonicalState | null, candidate: CanonicalState): CanonicalState {

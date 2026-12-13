@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CanonicalState, LibraryPresentationContext, Playlist, PlaylistItem, PlaylistItemContext, PresentationContext, activeGroupKey, activePresentationContext, currentCueIndex, groupStarts, isCurrentContext, libraryPresentationContext, playlistItemContext, remoteDisplayMode, slideText } from './propresenter';
+import { arrangementFingerprint, CanonicalState, LibraryPresentationContext, Playlist, PlaylistItem, PlaylistItemContext, PresentationContext, activeGroupKey, activePresentationContext, currentCueIndex, groupStarts, isCurrentContext, libraryPresentationContext, playlistItemContext, remoteDisplayMode, slideText } from './propresenter';
 import { isNativeProxy } from './propresenter-client';
 import { ProPresenterSessionProvider, activePlaylistThumbnailUrl, genericPresentationThumbnailUrl, useActivePresentationCues, useLibraries, useLibraryItems, usePlaylistItems, usePlaylists, usePresentationCues, useProPresenterSession } from './propresenter-session';
 import './styles.css';
@@ -33,8 +33,12 @@ function PresentationBlock({ context, mode, quality, onRendered, followTarget = 
   const activeSnapshot = query.data?.snapshot ?? null;
   const active = currentCueIndex(state, context);
   const activeSnapshotCurrent = activeSnapshot?.transitionGeneration === arrangementGeneration;
-  const liveCueReady = context.source === 'active' ? Boolean(state?.playlistId === null && state?.playlistItemId === null && activeSnapshot?.verified && activeSnapshotCurrent) : context.source !== 'playlist' || !isCurrentContext(state, context)
-    || (activeSnapshot?.verified === true && activeSnapshotCurrent && activeSnapshot.playlistItemCacheKey === context.cacheKey);
+  const liveContext = isCurrentContext(state, context);
+  const verifiedSnapshot = activeSnapshot?.verified === true && activeSnapshotCurrent && activeSnapshot.presentationId === context.presentationId;
+  const liveCueReady = context.source === 'active' || (context.source === 'library' && liveContext)
+    ? Boolean(state?.playlistId === null && state?.playlistItemId === null && verifiedSnapshot)
+    : context.source !== 'playlist' || !liveContext || (verifiedSnapshot && activeSnapshot.playlistItemCacheKey === context.cacheKey);
+  const genericFingerprint = useMemo(() => arrangementFingerprint(slides), [slides]);
   const arrangementLabel = context.source === 'playlist' && context.arrangementName
     ? ` · ${context.arrangementName}${isCurrentContext(state, context) ? '' : ' · 기본 cue 기준'}`
     : '';
@@ -59,9 +63,10 @@ function PresentationBlock({ context, mode, quality, onRendered, followTarget = 
             data-context-key={context.cacheKey}
             data-slide-index={slide.cueIndex}
             onClick={() => {
-              if (context.source === 'library') void commands.triggerLibraryCue(context, slide.cueIndex).catch(() => undefined);
-              else if (context.source === 'playlist') void commands.triggerPlaylistCue(context, { ...slide, ...(activeSnapshot?.verified && activeSnapshotCurrent ? { sourceArrangementFingerprint: activeSnapshot.arrangementFingerprint, sourceArrangementGeneration: activeSnapshot.transitionGeneration } : {}) }).catch(() => undefined);
-              else void commands.triggerPresentationCue(context, slide).catch(() => undefined);
+              const target = { ...slide, ...(verifiedSnapshot ? { sourceArrangementFingerprint: activeSnapshot.arrangementFingerprint, sourceArrangementGeneration: activeSnapshot.transitionGeneration } : {}), sourcePresentationFingerprint: genericFingerprint };
+              if (context.source === 'library' && !liveContext) void commands.triggerLibraryCue(context, target).catch(() => undefined);
+              else if (context.source === 'playlist') void commands.triggerPlaylistCue(context, target).catch(() => undefined);
+              else void commands.triggerPresentationCue(context.source === 'active' ? context : activePresentationContext(context.presentationId, context.name), target).catch(() => undefined);
             }}
           >
             <span className={`slide-preview ${mode === 'text' ? 'text-slide' : ''}`}>

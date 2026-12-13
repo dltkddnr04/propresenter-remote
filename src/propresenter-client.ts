@@ -487,11 +487,13 @@ export class ProPresenterClient {
     }, REQUEST_TIMEOUT_MS);
     try {
       if (signal?.aborted) { abort(); return await cancellation; }
-      const fetchPromise = Promise.resolve().then(() => this.fetcher.call(globalThis, `${this.base}${path}`, {
+      const fetchPromise = Promise.resolve().then(() => {
+        if (controller.signal.aborted) throw abortError();
+        return this.fetcher.call(globalThis, `${this.base}${path}`, {
         cache: 'no-store',
         headers: { Accept: 'application/json' },
         signal: controller.signal,
-      }));
+      }); });
       // A non-standard fetch receiver may ignore AbortController. Keep its
       // eventual rejection observed while the explicit race still guarantees
       // that every request settles within the client deadline.

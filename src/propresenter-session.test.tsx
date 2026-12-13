@@ -48,6 +48,10 @@ describe('canonical snapshot transitions', () => {
     expect(verifier.verify(b, 'presentation-x', 'chorus-fingerprint', bGeneration, true).verified).toBe(false);
     expect(verifier.verify(b, 'presentation-x', 'chorus-fingerprint', bGeneration, true).verified).toBe(true);
     expect(verifier.isVerified(b, 'chorus-fingerprint', bGeneration)).toBe(true);
+    for (let read = 0; read < 5; read += 1) {
+      expect(verifier.verify(b, 'presentation-x', 'full-fingerprint', bGeneration, true).verified).toBe(false);
+      expect(verifier.isVerified(b, 'full-fingerprint', bGeneration)).toBe(false);
+    }
   });
 
   it('does not verify a same-UUID item transition when the previous arrangement was never verified', () => {
@@ -218,6 +222,40 @@ describe('shared command service', () => {
     expect(calls).not.toContain('/v1/presentation/active/group/1/trigger');
   });
 
+  it('cancels queued commands on connection switch and leaves the new session usable', async () => {
+    const commands: string[] = [];
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/v1/trigger/next') {
+        commands.push(url.hostname);
+        if (url.hostname === 'device-a.local') return new Promise<Response>(() => undefined);
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      if (url.pathname === '/v1/presentation/slide_index') return Promise.resolve(response({ presentation_index: { presentation_id: id('presentation-a'), index: 0 } }));
+      if (url.pathname === '/v1/playlist/active') return Promise.resolve(response(emptyActive));
+      if (url.pathname === '/v1/status/slide') return Promise.resolve(response({ current: null, next: null }));
+      if (url.pathname === '/v1/status/layers') return Promise.resolve(response(layers));
+      throw new Error('unexpected ' + url.pathname);
+    }));
+    let session: ProPresenterSession | null = null;
+    function Probe() { session = useProPresenterSession(); return <span>{session.connection.status}</span>; }
+    container = document.createElement('div'); document.body.append(container);
+    queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, refetchInterval: false } } });
+    root = createRoot(container);
+    const render = (host: string) => act(async () => root?.render(<React.StrictMode><QueryClientProvider client={queryClient}><ProPresenterSessionProvider settings={{ host, port: 1025 }}><Probe /></ProPresenterSessionProvider></QueryClientProvider></React.StrictMode>));
+    await render('device-a.local');
+    await vi.waitFor(() => expect(session?.connection.status).toBe('connected'));
+    const first = session!.commands.next().catch((error) => error);
+    const queued = session!.commands.next().catch((error) => error);
+    await vi.waitFor(() => expect(commands).toEqual(['device-a.local']));
+    await render('device-b.local');
+    await expect(first).resolves.toBeInstanceOf(Error);
+    await expect(queued).resolves.toBeInstanceOf(Error);
+    await vi.waitFor(() => expect(session?.connection.status).toBe('connected'));
+    await expect(session!.commands.next()).resolves.toBeUndefined();
+    expect(commands).toEqual(['device-a.local', 'device-b.local']);
+  });
+
   it('accepts a valid enriched playlist group even when the root cache is raw', async () => {
     const calls: string[] = [];
     const livePlaylist = { uuid: 'playlist-b', name: 'Playlist B', index: 0 };
@@ -369,9 +407,12 @@ describe('shared command service', () => {
 
   it('settles an active presentation cue command without leaving pending set', async () => {
     const calls: string[] = [];
+    const currentContext = { source: 'active' as const, presentationId: 'presentation-a', name: 'Presentation A', cacheKey: 'active:presentation-a' };
+    const payload = { presentation: { id: id('presentation-a'), groups: [{ name: 'Group', color: null, slides: [{ enabled: true, text: 'A', notes: '', label: '1' }] }] } };
     vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
       const path = new URL(String(input)).pathname;
       calls.push(path);
+      if (path === '/v1/presentation/active') return Promise.resolve(response(payload));
       if (path === '/v1/presentation/active/0/trigger') return Promise.resolve(new Response(null, { status: 204 }));
       if (path === '/v1/presentation/slide_index') return Promise.resolve(response({ presentation_index: { presentation_id: id('presentation-a'), index: 0 } }));
       if (path === '/v1/playlist/active') return Promise.resolve(response(emptyActive));
@@ -380,15 +421,19 @@ describe('shared command service', () => {
       throw new Error(`unexpected ${path}`);
     }));
     let session: ProPresenterSession | null = null;
-    function Probe() { session = useProPresenterSession(); return <span>{session.connection.status}</span>; }
+    let cues: ReturnType<typeof usePresentationCues> | null = null;
+    function Probe() { session = useProPresenterSession(); cues = usePresentationCues(currentContext); return <span>{session.connection.status}</span>; }
     container = document.createElement('div'); document.body.append(container);
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, refetchInterval: false } } });
     root = createRoot(container);
     await act(async () => root?.render(<QueryClientProvider client={queryClient}><ProPresenterSessionProvider settings={{ host: '172.30.1.51', port: 1025 }}><Probe /></ProPresenterSessionProvider></QueryClientProvider>));
     await vi.waitFor(() => expect(session?.connection.status).toBe('connected'));
 
-    const currentContext = { source: 'active' as const, presentationId: 'presentation-a', name: 'Presentation A', cacheKey: 'active:presentation-a' };
-    await expect(session!.commands.triggerPresentationCue(currentContext, cueTarget(0, '', '', ''))).resolves.toBeUndefined();
+    await vi.waitFor(() => expect(cues?.data?.snapshot?.verified).toBe(true));
+    await expect(session!.commands.triggerPresentationCue(currentContext, cueTarget(0, 'A', '1'))).rejects.toMatchObject({ kind: 'command' });
+    expect(calls).not.toContain('/v1/presentation/active/0/trigger');
+    const snapshot = cues!.data!.snapshot!;
+    await expect(session!.commands.triggerPresentationCue(currentContext, { ...cues!.data!.slides[0], sourceArrangementFingerprint: snapshot.arrangementFingerprint, sourceArrangementGeneration: snapshot.transitionGeneration })).resolves.toBeUndefined();
     expect(calls).toContain('/v1/presentation/active/0/trigger');
     expect(session?.commands.pending).toBe(false);
   });
@@ -729,9 +774,14 @@ describe('shared command service', () => {
 
   it('releases pending after inactive playlist activation fails and accepts the next command', async () => {
     const calls: string[] = [];
+    let moved = true;
     vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
       const path = new URL(String(input)).pathname;
       calls.push(path);
+      if (path === '/v1/playlist/playlist-a') return Promise.resolve(response({ id: id('playlist-a'), items: [
+        { id: id('item-a', 'Item A', 1), type: 'presentation', presentation_info: { presentation_uuid: 'presentation-a' }, is_hidden: false, is_pco: false },
+        { id: id('item-b', 'Item B', moved ? 3 : 2), type: 'presentation', presentation_info: { presentation_uuid: 'presentation-b', arrangement_name: 'Full' }, is_hidden: false, is_pco: false },
+      ] }));
       if (path === '/v1/playlist/playlist-a/2/trigger') return Promise.resolve(new Response(null, { status: 503 }));
       if (path === '/v1/trigger/next') return Promise.resolve(new Response(null, { status: 204 }));
       if (path === '/v1/presentation/slide_index') return Promise.resolve(response({ presentation_index: { presentation_id: id('presentation-a'), index: 0 } }));
@@ -750,6 +800,9 @@ describe('shared command service', () => {
 
     const context = { source: 'playlist' as const, playlistId: 'playlist-a', playlistName: 'Playlist A', playlistItemId: 'item-b', playlistItemIndex: asPlaylistItemIndex(2)!, presentationId: 'presentation-b', arrangementName: 'Full', kind: 'presentation' as const, name: 'Presentation B', cacheKey: 'playlist-a:item-b:2:presentation-b:Full' };
     const target = cueTarget(0, 'B slide', '1');
+    await expect(session!.commands.triggerPlaylistCue(context, target)).rejects.toMatchObject({ kind: 'command' });
+    expect(calls).not.toContain('/v1/playlist/playlist-a/2/trigger');
+    moved = false;
     await expect(session!.commands.triggerPlaylistCue(context, target)).rejects.toMatchObject({ kind: 'http', path: '/v1/playlist/playlist-a/2/trigger' });
     await vi.waitFor(() => expect(session?.commands.pending).toBe(false));
     await vi.waitFor(() => expect(session?.commands.error).toContain('503'));
