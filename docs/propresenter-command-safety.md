@@ -11,7 +11,7 @@
 | Library cue | library ID + presentation ID + cue index | library-scoped endpoint가 대상을 지정 | 후속 canonical poll | command error, 다음 명령은 계속 가능 |
 | active group | active presentation ID + playlist item identity + arrangement fingerprint + group key/index | fresh slide output과 동일 generation 확인 | 후속 canonical poll | stale/placeholder group은 disabled 또는 거부 |
 
-명령 큐는 최대 8개이며, 대기 중인 명령은 3초가 지나면 실행하지 않는다. 각 명령의 전체 deadline은 10초이고, 단계별 HTTP timeout과 전환 대기 timeout도 별도로 적용한다. 하나가 실패해도 queue tail은 다음 명령을 받을 수 있도록 항상 해제된다.
+명령 큐는 실행 중인 명령을 포함해 최대 8개이며, 대기 중인 명령은 등록 후 3초에 선행 명령의 완료 여부와 무관하게 `not-sent`로 종료하고 큐 슬롯을 즉시 반환한다. 만료된 명령은 FIFO 체인에 남더라도 실제 요청을 전송하지 않으며, 이후 명령은 실행 중인 선행 명령을 추월하지 않는다. 연결이 종료되면 대기 명령도 즉시 취소한다. 각 명령의 전체 deadline은 10초이고, 단계별 HTTP timeout과 전환 대기 timeout도 별도로 적용한다. 하나가 실패해도 queue tail은 다음 명령을 받을 수 있도록 항상 해제된다.
 
 `/v1/presentation/active/{index}/trigger`와 group trigger는 숫자 index를 사용하므로, 현재 active presentation/arrangement를 확인할 수 없는 상태에서는 실행하지 않는다. cue UUID가 runtime에 존재하지 않는 경우에는 group occurrence, slide offset, 인접 cue, 내용 fingerprint를 보조 증거로만 사용하고, ambiguity를 임의로 해소하지 않는다.
 
