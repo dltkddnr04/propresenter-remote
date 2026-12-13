@@ -102,10 +102,12 @@ jobs:
             test "$tag" = "v$version"
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo "publish=false" >> "$GITHUB_OUTPUT"
-            echo "Release $tag already exists; no overwrite."
-            exit 0
+          if existing="$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [[ "$existing" != true ]]; then
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              echo "Release $tag already exists; no overwrite."
+              exit 0
+            fi
           fi
           if [[ "$GITHUB_REF_TYPE" == branch ]]; then
             test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
@@ -131,7 +133,15 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == branch ]]; then
             test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
           fi
-          gh release create "$RELEASE_TAG" release/ProPresenter-Remote-macOS-universal.zip release/SHA256SUMS --target "$GITHUB_SHA" --title "ProPresenter Remote $RELEASE_TAG" --generate-notes --notes "Universal 2 macOS build with bundled offline UI; ad-hoc signed, not notarized. Automated Linux/macOS, dependency audit and synthetic browser tests passed. Physical ProPresenter output tests have not been performed. Source: $GITHUB_SHA"
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --draft --target "$GITHUB_SHA" --title "ProPresenter Remote $RELEASE_TAG" --generate-notes --notes "Universal 2 macOS build with bundled offline UI; ad-hoc signed, not notarized. Automated tests passed. Physical ProPresenter output tests have not been performed. Source: $GITHUB_SHA"
+          fi
+          test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
+          test "$(gh release view "$RELEASE_TAG" --json targetCommitish --jq .targetCommitish)" = "$GITHUB_SHA"
+          gh release upload "$RELEASE_TAG" release/ProPresenter-Remote-macOS-universal.zip release/SHA256SUMS --clobber
+          gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | grep -Fx ProPresenter-Remote-macOS-universal.zip
+          gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | grep -Fx SHA256SUMS
+          gh release edit "$RELEASE_TAG" --draft=false
           gh release view "$RELEASE_TAG" --json url,tagName,isDraft,assets
 
   deploy:

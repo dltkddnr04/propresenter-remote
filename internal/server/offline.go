@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"io/fs"
 	"net/http"
+	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -14,34 +16,48 @@ func isNavigation(path string) bool {
 	return path == "/" || path == "/remote" || path == "/remote/"
 }
 
-// navigationWriter forwards a successful response immediately, but discards
-// an upstream 5xx so the handler can serve the packaged index instead.
-// Never mix Worker HTML with bundled JavaScript/CSS after headers commit.
+// Hold navigation headers and the bounded HTML body until the upstream
+// completes. Static assets and API responses remain streaming.
+const maxNavigationBytes = 2 << 20
 type navigationWriter struct {
-	http.ResponseWriter
-	committed bool
+	header http.Header
+	body bytes.Buffer
+	status int
 	failed bool
 }
-
+func (w *navigationWriter) Header() http.Header { return w.header }
 func (w *navigationWriter) WriteHeader(code int) {
-	if w.committed || w.failed { return }
-	if code < 200 { return }
-	if code >= 500 {
-		w.failed = true
-		return
-	}
-	w.committed = true
-	w.ResponseWriter.WriteHeader(code)
+	if code >= 200 && w.status == 0 { w.status = code }
 }
 func (w *navigationWriter) Write(b []byte) (int, error) {
-	if !w.committed && !w.failed { w.WriteHeader(http.StatusOK) }
-	if w.failed { return len(b), nil }
-	return w.ResponseWriter.Write(b)
+	if w.status == 0 { w.status = http.StatusOK }
+	if w.body.Len()+len(b) > maxNavigationBytes {
+		w.failed = true
+		return 0, fmt.Errorf("navigation exceeds limit")
+	}
+	return w.body.Write(b)
 }
-func (w *navigationWriter) Flush() {
-	if w.failed { return }
-	if !w.committed { w.WriteHeader(http.StatusOK) }
-	_ = http.NewResponseController(w.ResponseWriter).Flush()
+func (w *navigationWriter) Flush() {}
+func (w *navigationWriter) complete(method string) bool {
+	if w.failed || w.status != http.StatusOK || !strings.EqualFold(strings.TrimSpace(strings.SplitN(w.header.Get("Content-Type"), ";", 2)[0]), "text/html") { return false }
+	if method == http.MethodHead { return true }
+	if w.body.Len() == 0 { return false }
+	if n, err := strconv.ParseInt(w.header.Get("Content-Length"), 10, 64); err == nil && n != int64(w.body.Len()) { return false }
+	return true
+}
+func captureNavigation(h http.Handler, r *http.Request, w *navigationWriter) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			if recovered != http.ErrAbortHandler { panic(recovered) }
+			w.failed = true
+		}
+	}()
+	h.ServeHTTP(w, r)
+}
+func (w *navigationWriter) deliver(dst http.ResponseWriter, method string) {
+	for key, values := range w.header { dst.Header()[key] = append([]string(nil), values...) }
+	dst.WriteHeader(w.status)
+	if method != http.MethodHead { _, _ = dst.Write(w.body.Bytes()) }
 }
 
 func (proxy *handler) serveOfflineIndex(w http.ResponseWriter, r *http.Request) {

@@ -116,7 +116,7 @@ func newReverseProxy(target *url.URL, client *http.Client, isProPresenter bool, 
 
 			incomingPath := request.URL.EscapedPath()
 			if _, command := apiRoute(incomingPath); isProPresenter && command {
-				request.Close = true
+				*request = *request.WithContext(context.WithValue(request.Context(), commandTransportKey{}, true))
 			}
 			if incomingPath == "" {
 				incomingPath = "/"
@@ -178,11 +178,12 @@ func newReverseProxy(target *url.URL, client *http.Client, isProPresenter bool, 
 // Mutating GETs are not idempotent. A dedicated transport that never reuses a
 // connection prevents net/http's retry of GETs after a reused connection fails.
 // Disable HTTP/2 as well: stream-level retry semantics are not a command contract.
+type commandTransportKey struct{}
 type splitTransport struct {
 	read, command http.RoundTripper
 }
 func (t splitTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	if r.Close { return t.command.RoundTrip(r) }
+	if mutation, _ := r.Context().Value(commandTransportKey{}).(bool); mutation { return t.command.RoundTrip(r) }
 	return t.read.RoundTrip(r)
 }
 
@@ -424,13 +425,15 @@ func (proxy *handler) ServeHTTP(responseWriter http.ResponseWriter, request *htt
 			}
 			// Suppress an upstream error response before committing its headers.
 			// Successful Worker HTML remains the primary, automatically updated UI.
-			writer := &navigationWriter{ResponseWriter: responseWriter}
+			writer := &navigationWriter{header: make(http.Header)}
 			ctx, cancel := context.WithTimeout(request.Context(), 5*time.Second)
 			defer cancel()
-			proxy.worker.ServeHTTP(writer, request.WithContext(ctx))
-			if writer.failed {
+			navigation := request.Clone(ctx)
+			for _, name := range []string{"If-None-Match", "If-Modified-Since", "Range", "If-Range"} { navigation.Header.Del(name) }
+			captureNavigation(proxy.worker, navigation, writer)
+			if ctx.Err() != nil || !writer.complete(request.Method) {
 				proxy.serveOfflineIndex(responseWriter, request)
-			}
+			} else { writer.deliver(responseWriter, request.Method) }
 			return
 		}
 	}

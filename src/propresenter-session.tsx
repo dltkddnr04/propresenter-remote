@@ -201,6 +201,7 @@ export class ArrangementTransitionVerifier {
     const rejected = (count = 0): ArrangementVerification => ({ verified: false, count, transitionGeneration: generation });
     // A late response from an obsolete query must not reset a new candidate.
     if (state.identityCoherent === false || key !== this.outputKey || expectedGeneration !== generation) return rejected();
+    const previouslyValid = this.valid;
     this.valid = false;
     if (!allowed || !state.presentationId || responsePresentationId !== state.presentationId) {
       this.candidate = null;
@@ -214,6 +215,10 @@ export class ArrangementTransitionVerifier {
     if (this.conflictsWithHistory(key, state.presentationId, fingerprint) || (this.previousFingerprint !== null && fingerprint === this.previousFingerprint)) {
       this.candidate = null;
       return rejected();
+    }
+    if (previouslyValid && this.lastVerified?.outputKey === key && this.lastVerified.generation === generation && this.lastVerified.fingerprint === fingerprint) {
+      this.valid = true;
+      return { verified: true, count: Math.max(2, this.candidate?.count ?? 0), transitionGeneration: generation };
     }
     const baseKey = arrangementOutputBaseKey(state);
     if (this.explicitUuidTransitionBaseKey === baseKey && this.explicitUuidTransitionGeneration === generation

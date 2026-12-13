@@ -605,6 +605,7 @@ describe('shared command service', () => {
     await vi.waitFor(() => expect(session?.commands.pending).toBe(false));
     expect(session!.arrangementGeneration).toBe(arrangementGeneration);
     expect(session!.arrangementVerifier.isVerified(session!.state!, bArrangementFingerprint, arrangementGeneration)).toBe(true);
+    await act(async () => session!.commands.clearError());
     await expect(session!.commands.triggerPlaylistCue(inactiveContext, cueTarget(0, 'B slide 1', '1', 'Group', 0, 0, null, null, bArrangementFingerprint, arrangementGeneration))).resolves.toBeUndefined();
     expect(calls.slice(beforeActiveClick)).not.toContain('/v1/playlist/playlist-a/2/trigger');
     expect(calls).toContain('/v1/presentation/active/1/trigger');

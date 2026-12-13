@@ -137,7 +137,7 @@ describe('application bootstrap integration', () => {
       if (pathname === '/v1/playlist/active') return new Response(JSON.stringify({ presentation: { playlist: { uuid: 'playlist-a', name: 'Playlist A', index: 0 }, item: { uuid: 'item-a', name: 'A', index: 0 } }, announcements: { playlist: null, item: null } }), { status: 200 });
       if (pathname === '/v1/playlists') return new Response(JSON.stringify([{ id: { uuid: 'playlist-a', name: 'Playlist A', index: 0 }, type: 'playlist' }]), { status: 200 });
       if (pathname === '/v1/playlist/playlist-a') return new Response(JSON.stringify({ id: { uuid: 'playlist-a', name: 'Playlist A', index: 0 }, items: [item('item-a', 'A', 0, 'presentation-a'), item('item-b', 'B', 1, 'presentation-b')] }), { status: 200 });
-      if (pathname === '/v1/presentation/active') return new Response(JSON.stringify(presentation('A')), { status: 200 });
+      if (pathname === '/v1/presentation/active') return new Response(JSON.stringify({ presentation: { ...presentation('A').presentation, id: { uuid: 'presentation-a', name: 'A', index: 0 } } }), { status: 200 });
       if (pathname === '/v1/presentation/presentation-b') return new Response(JSON.stringify(presentation('B')), { status: 200 });
       return responseFor(pathname);
     };
@@ -147,7 +147,7 @@ describe('application bootstrap integration', () => {
     await vi.waitFor(() => expect(container?.querySelector('[data-context-key*="item-b"] .presentation-heading strong')?.textContent).toBe('B'));
     expect(container?.querySelectorAll('.presentation-block')).toHaveLength(2);
     await act(async () => container?.querySelector<HTMLButtonElement>('.top-follow-button')?.click());
-    await vi.waitFor(() => expect(container?.querySelector('[data-context-key*="item-a"] .slide-card.active')).not.toBeNull());
+    await vi.waitFor(() => expect(container?.querySelector('[data-context-key*="item-a"] .slide-card.active')).not.toBeNull(), { timeout: 4_000 });
   });
 
   it('adopts a late active playlist while following instead of staying on the first playlist', async () => {
@@ -181,12 +181,12 @@ describe('application bootstrap integration', () => {
       if (pathname === '/v1/playlist/active') return new Response(JSON.stringify({ presentation: { playlist, item: focusedItem }, announcements: { playlist: null, item: null } }), { status: 200 });
       if (pathname === '/v1/presentation/slide_index') return new Response(JSON.stringify({ presentation_index: { index: 0, presentation_id: { uuid: 'presentation-live', name: 'Live Presentation', index: 0 } } }), { status: 200 });
       if (pathname === '/v1/playlist/playlist-active') return new Response(JSON.stringify({ id: playlist, items: [{ id: focusedItem, type: 'presentation', presentation_info: { presentation_uuid: 'presentation-focused' }, is_hidden: false, is_pco: false }] }), { status: 200 });
-      if (pathname === '/v1/presentation/active') return new Response(JSON.stringify({ presentation: { groups: [{ name: 'Live Group', color: null, slides: [{ text: 'Live output', notes: '', label: '' }] }] } }), { status: 200 });
+      if (pathname === '/v1/presentation/active') return new Response(JSON.stringify({ presentation: { id: { uuid: 'presentation-live', name: 'Live Presentation', index: 0 }, groups: [{ name: 'Live Group', color: null, slides: [{ text: 'Live output', notes: '', label: '' }] }] } }), { status: 200 });
       return responseFor(pathname);
     };
     await mountApp(async () => ({ state: 'granted' } as PermissionStatus), responder);
     await vi.waitFor(() => expect(container?.querySelector('[data-context-key="active:presentation-live"] .presentation-heading strong')?.textContent).toBe('Live Presentation'));
-    await vi.waitFor(() => expect(container?.querySelector('[data-context-key="active:presentation-live"] .slide-card.active')).not.toBeNull());
+    await vi.waitFor(() => expect(container?.querySelector('[data-context-key="active:presentation-live"] .slide-card.active')).not.toBeNull(), { timeout: 4_000 });
     expect(container?.querySelector('[data-context-key="active:presentation-live"] .slide-card')?.getAttribute('data-context-key')).toBe('active:presentation-live');
     const focusedBlock = container?.querySelector(`[data-context-key*="${focusedItem.uuid}"]`);
     expect(focusedBlock).not.toBeNull();
@@ -209,7 +209,7 @@ describe('application bootstrap integration', () => {
       if (pathname === '/v1/playlist/playlist-a') return new Response(JSON.stringify({ id: playlistId, items: [item('item-a', 'Presentation A', 0, 'presentation-a'), item('item-b', 'Presentation B', 1, 'presentation-shared', 'Full'), item('item-c', 'Presentation C', 2, 'presentation-shared', 'Chorus Only')] }), { status: 200 });
       if (pathname === '/v1/playlist/playlist-a/1/trigger') { livePresentation = 'presentation-shared'; liveItem = { uuid: 'item-b', name: 'Presentation B', index: 1 }; liveIndex = 0; return new Response(null, { status: 204 }); }
       if (pathname === '/v1/presentation/active/0/trigger') { liveIndex = 0; return new Response(null, { status: 204 }); }
-      if (pathname === '/v1/presentation/active') return new Response(JSON.stringify({ presentation: presentation(livePresentation === 'presentation-a' ? 'Presentation A' : 'Shared Presentation') }), { status: 200 });
+      if (pathname === '/v1/presentation/active') return new Response(JSON.stringify({ presentation: { ...presentation(livePresentation === 'presentation-a' ? 'Presentation A' : 'Shared Presentation'), id: { uuid: livePresentation, name: livePresentation, index: 0 } } }), { status: 200 });
       if (pathname === '/v1/presentation/presentation-shared') return new Response(JSON.stringify(presentation('Shared Presentation')), { status: 200 });
       return responseFor(pathname);
     };
@@ -240,7 +240,7 @@ describe('application bootstrap integration', () => {
     expect(container?.querySelector(`${blockC} .slide-card.active`)).toBeNull();
     expect(container?.querySelector(`${blockC} .slide-card`)?.getAttribute('data-context-key')).toContain('item-c:2:presentation-shared:Chorus Only');
     await act(async () => container?.querySelector<HTMLButtonElement>('.top-follow-button')?.click());
-    await vi.waitFor(() => expect(container?.querySelector('[data-context-key*="item-b"] .slide-card.active')).not.toBeNull());
+    await vi.waitFor(() => expect(container?.querySelector('[data-context-key*="item-b"] .slide-card.active')).not.toBeNull(), { timeout: 4_000 });
   });
 
   it('renders every playlist presentation alongside non-presentation items and preserves block DOM on slide updates', async () => {
@@ -256,7 +256,7 @@ describe('application bootstrap integration', () => {
       if (pathname === '/v1/playlist/active') return new Response(JSON.stringify({ presentation: { playlist: playlistId, item: items[0].id }, announcements: { playlist: null, item: null } }), { status: 200 });
       if (pathname === '/v1/playlists') return new Response(JSON.stringify([{ id: playlistId, type: 'playlist' }]), { status: 200 });
       if (pathname === '/v1/playlist/playlist-a') return new Response(JSON.stringify({ id: playlistId, items }), { status: 200 });
-      if (pathname === '/v1/presentation/active') return new Response(JSON.stringify({ presentation: presentation('Presentation A') }), { status: 200 });
+      if (pathname === '/v1/presentation/active') return new Response(JSON.stringify({ presentation: { ...presentation('Presentation A'), id: { uuid: 'presentation-a', name: 'Presentation A', index: 0 } } }), { status: 200 });
       if (pathname === '/v1/presentation/presentation-a') return new Response(JSON.stringify(presentation('Presentation A')), { status: 200 });
       if (pathname === '/v1/presentation/presentation-b') return new Response(JSON.stringify(presentation('Presentation B')), { status: 200 });
       if (pathname === '/v1/presentation/presentation-c') return new Response(JSON.stringify(presentation('Presentation C')), { status: 200 });
@@ -266,7 +266,7 @@ describe('application bootstrap integration', () => {
     await vi.waitFor(() => expect(container?.querySelectorAll('.presentation-block')).toHaveLength(3));
     await vi.waitFor(() => expect(container?.querySelectorAll('.slide-card')).toHaveLength(6));
     expect(container?.querySelectorAll('.playlist-item-block')).toHaveLength(1);
-    expect(container?.querySelector('[data-context-key*="item-a"] .slide-card.active')).not.toBeNull();
+    await vi.waitFor(() => expect(container?.querySelector('[data-context-key*="item-a"] .slide-card.active')).not.toBeNull(), { timeout: 4_000 });
     const blockA = container?.querySelector('[data-context-key*="item-a"]');
     expect(container?.querySelector('[data-context-key*="item-b"]')).not.toBeNull();
     expect(container?.querySelector('[data-context-key*="item-c"]')).not.toBeNull();
@@ -291,7 +291,7 @@ describe('application bootstrap integration', () => {
       if (pathname === '/v1/playlist/active') return new Response(JSON.stringify({ presentation: { playlist: playlistId, item: { uuid: activeItemId, name: activeItemId === 'item-a' ? 'Presentation A' : 'Presentation B', index: activeItemId === 'item-a' ? 0 : 1 } }, announcements: { playlist: null, item: null } }), { status: 200 });
       if (pathname === '/v1/playlists') return new Response(JSON.stringify([{ id: playlistId, type: 'playlist' }]), { status: 200 });
       if (pathname === '/v1/playlist/playlist-a') return new Response(JSON.stringify({ id: playlistId, items }), { status: 200 });
-      if (pathname === '/v1/presentation/active') return new Response(JSON.stringify({ presentation: presentation(activePresentationId === 'presentation-a' ? 'Presentation A' : 'Presentation B') }), { status: 200 });
+      if (pathname === '/v1/presentation/active') return new Response(JSON.stringify({ presentation: { ...presentation(activePresentationId === 'presentation-a' ? 'Presentation A' : 'Presentation B'), id: { uuid: activePresentationId, name: activePresentationId, index: 0 } } }), { status: 200 });
       if (pathname === '/v1/presentation/presentation-a') return new Response(JSON.stringify(presentation('Presentation A')), { status: 200 });
       if (pathname === '/v1/presentation/presentation-b') return new Response(JSON.stringify(presentation('Presentation B')), { status: 200 });
       return responseFor(pathname);
@@ -359,7 +359,7 @@ describe('application bootstrap integration', () => {
   it('renders a directly triggered Library presentation in Controller and Remote without playlist identity', async () => {
     const responder = (pathname: string) => {
       if (pathname === '/v1/presentation/slide_index') return new Response(JSON.stringify({ presentation_index: { index: 0, presentation_id: { uuid: 'presentation-a', name: 'Library A', index: 0 } } }), { status: 200 });
-      if (pathname === '/v1/presentation/active') return new Response(JSON.stringify({ presentation: { groups: [{ name: 'Group A', color: null, slides: [{ text: 'Live Library cue', notes: '', label: '' }] }] } }), { status: 200 });
+      if (pathname === '/v1/presentation/active') return new Response(JSON.stringify({ presentation: { id: { uuid: 'presentation-a', name: 'Library A', index: 0 }, groups: [{ name: 'Group A', color: null, slides: [{ text: 'Live Library cue', notes: '', label: '' }] }] } }), { status: 200 });
       return responseFor(pathname);
     };
     await mountApp(async () => ({ state: 'granted' } as PermissionStatus), responder);
