@@ -509,7 +509,37 @@ function SessionProviderInstance({ settings, children }: { settings: ConnectionS
       const enqueuedAt = Date.now();
       const commandDeadline = enqueuedAt + COMMAND_TOTAL_DEADLINE_MS;
       queuedCommands.current += 1; setPending(true);
+      let waiting = true;
+      let released = false;
+      let rejectWaiting!: (error: ProPresenterApiError) => void;
+      const waitingFailure = new Promise<never>((_, reject) => { rejectWaiting = reject; });
+      const releaseSlot = () => {
+        if (released) return;
+        released = true;
+        queuedCommands.current -= 1;
+        if (!sessionAbort.signal.aborted) setPending(queuedCommands.current > 0);
+      };
+      const stopWaiting = () => {
+        waiting = false;
+        globalThis.clearTimeout(waitingTimer);
+        sessionAbort.signal.removeEventListener('abort', cancelWaiting);
+      };
+      const expireWaiting = (message: string) => {
+        if (!waiting) return;
+        stopWaiting();
+        releaseSlot();
+        const error = new ProPresenterApiError(message, '/v1/trigger', null, 'command', 'not-sent');
+        if (!sessionAbort.signal.aborted && epoch === commandEpoch.current && !uncertain.current) setCommandError(message);
+        rejectWaiting(error);
+      };
+      const cancelWaiting = () => expireWaiting('이전 연결의 명령은 실행하지 않습니다.');
+      const waitingTimer = globalThis.setTimeout(() => expireWaiting('오래된 명령은 실행하지 않았습니다. 현재 상태를 확인한 뒤 다시 시도해 주세요.'), COMMAND_QUEUE_MAX_AGE_MS);
+      sessionAbort.signal.addEventListener('abort', cancelWaiting, { once: true });
       const execute = async () => {
+        // The caller may already have received a not-sent rejection. Keep the
+        // FIFO chain intact, but never dispatch or release this slot twice.
+        if (!waiting) return;
+        stopWaiting();
         const controller = new AbortController();
         const cancelSession = () => controller.abort();
         sessionAbort.signal.addEventListener('abort', cancelSession, { once: true });
@@ -519,7 +549,7 @@ function SessionProviderInstance({ settings, children }: { settings: ConnectionS
           if (epoch !== commandEpoch.current || uncertain.current) throw commandFailure('이전 명령의 실행 결과를 확인할 수 없어 대기 명령을 취소했습니다.', '/v1/trigger');
           setCommandError(null);
           if (sessionAbort.signal.aborted) throw commandFailure('이전 연결의 명령은 실행하지 않습니다.', '/v1/trigger');
-          if (Date.now() - enqueuedAt > COMMAND_QUEUE_MAX_AGE_MS) {
+          if (Date.now() - enqueuedAt >= COMMAND_QUEUE_MAX_AGE_MS) {
             throw commandFailure('오래된 명령은 실행하지 않았습니다. 현재 상태를 확인한 뒤 다시 시도해 주세요.', '/v1/trigger');
           }
           commandStarted = true;
@@ -544,13 +574,12 @@ function SessionProviderInstance({ settings, children }: { settings: ConnectionS
           // command finished while it was in flight, the scheduler performs a
           // final pass instead of duplicating this completion's read.
           if (commandStarted && !sessionAbort.signal.aborted) scheduleReconciliation(sessionAbort);
-          queuedCommands.current -= 1;
-          setPending(queuedCommands.current > 0);
+          releaseSlot();
         }
       };
       const result = commandTail.current.then(execute, execute);
       commandTail.current = result.catch(() => undefined);
-      return result;
+      return Promise.race([result, waitingFailure]);
     };
     const waitForPlaylistContext = (context: PlaylistItemContext, commandDeadline: number, signal: AbortSignal): Promise<CanonicalState> => {
       if (signal.aborted) return Promise.reject(commandFailure('재생목록 전환 확인이 취소되었습니다.', '/v1/playlist/{playlist_id}/{index}/trigger'));
