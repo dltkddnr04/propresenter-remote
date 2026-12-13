@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -23,6 +24,7 @@ import (
 type stableBackend struct {
 	mu sync.Mutex
 	handler http.Handler
+	assets map[string]http.Handler
 	active int
 	closed bool
 }
@@ -35,6 +37,7 @@ func (s *stableBackend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h := s.handler
+	if retained := s.assets[r.URL.Path]; retained != nil { h = retained }
 	s.active++
 	s.mu.Unlock()
 	defer func() {
@@ -48,11 +51,17 @@ func (s *stableBackend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // trySwap never interrupts existing requests and never delays a new request
 // behind a long drain. The caller keeps the old generation alive on failure.
 func (s *stableBackend) trySwap(next http.Handler) bool {
+	return s.trySwapWithAssets(next,nil)
+}
+
+func (s *stableBackend) trySwapWithAssets(next http.Handler, assets map[string]http.Handler) bool {
 	if next == nil { return false }
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || s.active != 0 { return false }
 	s.handler = next
+	if s.assets == nil { s.assets = make(map[string]http.Handler) }
+	for path, handler := range assets { s.assets[path] = handler }
 	return true
 }
 
@@ -170,4 +179,17 @@ func runBackend(input io.Reader) error {
 	err = s.Serve(l)
 	if errors.Is(err, http.ErrServerClosed) { return nil }
 	return err
+}
+
+ // Keep content-addressed offline assets from previous generations available
+ // until this controller exits, including the HTML-to-assets handoff window.
+func offlineAssetRoutes(root fs.FS, h http.Handler) map[string]http.Handler {
+	if root == nil { return nil }
+	routes := make(map[string]http.Handler)
+	_ = fs.WalkDir(root, "assets", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil { return err }
+		if entry.Type().IsRegular() { routes["/__pp_offline/"+path] = h }
+		return nil
+	})
+	return routes
 }
