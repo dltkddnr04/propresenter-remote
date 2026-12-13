@@ -53,6 +53,8 @@ jobs:
       - run: go test ./...
       - run: go vet ./...
       - name: Build Universal 2 application
+        env:
+          PP_UPDATE_PUBLIC_KEY: ${{ vars.PP_UPDATE_PUBLIC_KEY }}
         shell: bash
         run: |
           set -euo pipefail
@@ -62,6 +64,7 @@ jobs:
             export PP_BUILD_VERSION="$version"
           fi
           sh scripts/package-macos.sh
+          PP_BACKEND_TEST_BINARY="$PWD/.build/ProPresenter Remote.app/Contents/MacOS/ProPresenter Remote" go test ./cmd/propresenter-remote -run TestPackagedBackendHandoff -count=1
           mkdir -p .build/release
           ditto -c -k --sequesterRsrc --keepParent '.build/ProPresenter Remote.app' .build/release/ProPresenter-Remote-macOS-universal.zip
           (cd .build/release && shasum -a 256 ProPresenter-Remote-macOS-universal.zip > SHA256SUMS)
@@ -126,10 +129,26 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          PP_UPDATE_PUBLIC_KEY: ${{ vars.PP_UPDATE_PUBLIC_KEY }}
+          PP_UPDATE_PRIVATE_KEY: ${{ secrets.PP_UPDATE_PRIVATE_KEY }}
         shell: bash
         run: |
           set -euo pipefail
           (cd release && sha256sum -c SHA256SUMS)
+          assets=(release/ProPresenter-Remote-macOS-universal.zip release/SHA256SUMS)
+          if [[ -n "$PP_UPDATE_PUBLIC_KEY" || -n "$PP_UPDATE_PRIVATE_KEY" ]]; then
+            test -n "$PP_UPDATE_PUBLIC_KEY"
+            test -n "$PP_UPDATE_PRIVATE_KEY"
+            key="$(mktemp)"
+            message="$(mktemp)"
+            trap 'rm -f "$key" "$message"' EXIT
+            chmod 600 "$key"
+            printf '%s\n' "$PP_UPDATE_PRIVATE_KEY" > "$key"
+            test "$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | base64 -w0)" = "$PP_UPDATE_PUBLIC_KEY"
+            { printf '%s\n' "$RELEASE_TAG"; cat release/SHA256SUMS; } > "$message"
+            openssl pkeyutl -sign -rawin -inkey "$key" -in "$message" | openssl base64 -A > release/SHA256SUMS.sig
+            assets+=(release/SHA256SUMS.sig)
+          fi
           if [[ "$GITHUB_REF_TYPE" == branch ]]; then
             test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
           fi
@@ -138,9 +157,12 @@ jobs:
           fi
           test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
           test "$(gh release view "$RELEASE_TAG" --json targetCommitish --jq .targetCommitish)" = "$GITHUB_SHA"
-          gh release upload "$RELEASE_TAG" release/ProPresenter-Remote-macOS-universal.zip release/SHA256SUMS --clobber
+          gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
           gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | grep -Fx ProPresenter-Remote-macOS-universal.zip
           gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | grep -Fx SHA256SUMS
+          if [[ -n "$PP_UPDATE_PUBLIC_KEY" ]]; then
+            gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | grep -Fx SHA256SUMS.sig
+          fi
           gh release edit "$RELEASE_TAG" --draft=false
           gh release view "$RELEASE_TAG" --json url,tagName,isDraft,assets
 
