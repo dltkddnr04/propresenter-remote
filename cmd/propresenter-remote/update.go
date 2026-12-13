@@ -223,8 +223,9 @@ func writeUpdateCache(p *updatePackage) error {
 }
 
 func(s *backendSupervisor) checkUpdates(ctx context.Context) {
+	if os.Getenv("PP_DISABLE_NATIVE_UPDATES") == "1" { return }
 	raw,err:=base64.StdEncoding.DecodeString(updatePublicKey)
-	if err!=nil || len(raw)!=ed25519.PublicKeySize { return }
+	if err!=nil || len(raw)!=ed25519.PublicKeySize { log.Print("native updates disabled: publisher key not provisioned"); return }
 	key:=ed25519.PublicKey(raw)
 	current:=buildVersion
 	apply:=func(p *updatePackage) bool {
