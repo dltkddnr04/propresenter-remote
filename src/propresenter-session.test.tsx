@@ -294,6 +294,47 @@ describe('shared command service', () => {
     expect(calls).not.toContain('/v1/presentation/active/group/1/trigger');
   });
 
+  it('expires queued commands while the FIFO head is still running and releases their capacity', async () => {
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname;
+      if (path === '/v1/presentation/slide_index') return Promise.resolve(response({ presentation_index: { presentation_id: id('presentation-a'), index: 0 } }));
+      if (path === '/v1/playlist/active') return Promise.resolve(response(emptyActive));
+      if (path === '/v1/status/slide') return Promise.resolve(response({ current: null, next: null }));
+      if (path === '/v1/status/layers') return Promise.resolve(response(layers));
+      throw new Error('unexpected ' + path);
+    }));
+    let session: ProPresenterSession | null = null;
+    function Probe() { session = useProPresenterSession(); return <span>{session.connection.status}</span>; }
+    container = document.createElement('div'); document.body.append(container);
+    queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, refetchInterval: false } } });
+    root = createRoot(container);
+    await act(async () => root?.render(<QueryClientProvider client={queryClient}><ProPresenterSessionProvider settings={{ host: 'device.local', port: 1025 }}><Probe /></ProPresenterSessionProvider></QueryClientProvider>));
+    await vi.waitFor(() => expect(session?.connection.status).toBe('connected'));
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const next = vi.spyOn(session!.client, 'next').mockImplementationOnce(() => held).mockResolvedValue(undefined);
+    vi.useFakeTimers();
+    try {
+      const first = session!.commands.next();
+      const waiting = Array.from({ length: 7 }, () => session!.commands.next().catch((error) => error));
+      await act(async () => { await Promise.resolve(); });
+      expect(next).toHaveBeenCalledTimes(1);
+      await expect(session!.commands.next()).rejects.toMatchObject({ kind: 'command' });
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+      for (const outcome of await Promise.all(waiting)) expect(outcome).toMatchObject({ outcome: 'not-sent', kind: 'command' });
+      expect(next).toHaveBeenCalledTimes(1);
+      expect(session!.commands.pending).toBe(true);
+      expect(session!.commands.blocked).toBe(false);
+      const fresh = session!.commands.next();
+      await act(async () => { release(); await first; await fresh; });
+      expect(next).toHaveBeenCalledTimes(2);
+      expect(session!.commands.pending).toBe(false);
+    } finally {
+      release();
+      vi.useRealTimers();
+    }
+  });
+
   it('cancels queued commands on connection switch and leaves the new session usable', async () => {
     const commands: string[] = [];
     vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
