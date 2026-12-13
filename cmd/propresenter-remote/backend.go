@@ -112,8 +112,17 @@ func startBackend(ctx context.Context, executable string, cfg backendConfig) (*b
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		conn, err := dial(ctx, "", "")
-		if err == nil { conn.Close(); return p, nil }
+		probeCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		req, _ := http.NewRequestWithContext(probeCtx, http.MethodGet, "http://backend.invalid/v1/status/layers", nil)
+		resp, err := t.RoundTrip(req)
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusUnauthorized {
+				cancel()
+				return p, nil
+			}
+		}
+		cancel()
 		select {
 		case <-ctx.Done(): return fail(ctx.Err())
 		case <-p.done: return fail(fmt.Errorf("backend exited before readiness"))
