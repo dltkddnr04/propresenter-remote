@@ -1,0 +1,42 @@
+name: Prepare dependency lock
+on:
+  push:
+    branches: [hardening/full-audit-phase1]
+    paths: ['.github/workflows/prepare-dependencies.yml']
+permissions:
+  contents: read
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Resolve candidate lockfile
+        run: |
+          cp package-lock.json /tmp/previous-lock.json
+          npm install --save-dev '@types/node@^22' --package-lock-only --ignore-scripts
+          npm audit fix --package-lock-only --ignore-scripts || true
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          import crypto from 'node:crypto';
+          const old = JSON.parse(fs.readFileSync('/tmp/previous-lock.json', 'utf8'));
+          const next = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
+          const meta = Object.fromEntries(Object.entries(next).filter(([k]) => k !== 'packages'));
+          const changes = Object.entries(next.packages).filter(([k,v]) => JSON.stringify(old.packages[k]) !== JSON.stringify(v));
+          const removed = Object.keys(old.packages).filter(k => !(k in next.packages));
+          const data = Buffer.from(JSON.stringify({meta,changes,removed,package:JSON.parse(fs.readFileSync('package.json','utf8'))}));
+          const b64=data.toString('base64');
+          console.log('PP_LOCK_META '+JSON.stringify({length:b64.length,sha256:crypto.createHash('sha256').update(data).digest('hex')}));
+          for(let i=0;i<b64.length;i+=2000) console.log('PP_LOCK_CHUNK '+i+' '+b64.slice(i,i+2000));
+          JS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dependency-candidate
+          path: |
+            package.json
+            package-lock.json

@@ -346,7 +346,7 @@ export function resolveActiveCueIndex(_context: PlaylistItemContext, target: Pre
     if ((target.groupFingerprintMultiplicity ?? 1) !== 1) return { status: 'ambiguous' };
     const matches = slides.filter((slide) => slide.groupFingerprint === target.groupFingerprint && slide.slideOffset === target.slideOffset && cueContentKey(slide) === targetContent);
     if (matches.length === 1) return { status: 'matched', cueIndex: matches[0].cueIndex };
-    return { status: matches.length > 1 ? 'ambiguous' : 'not-found' };
+    return { status: matches.length > 1 || slides.filter((slide) => cueContentKey(slide) === targetContent).length > 1 ? 'ambiguous' : 'not-found' };
   }
   const contentMatches = slides.filter((slide) => cueContentKey(slide) === targetContent);
   const sameName = contentMatches.filter((slide) => slide.groupName === target.groupName);
